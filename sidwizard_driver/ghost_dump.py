@@ -11,6 +11,7 @@ import tempfile
 
 from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
 
+from .cli import add_capture
 from .fetch import fetch_disk1_d64
 from .sidwizard import Sidwizard, SidwizardError
 
@@ -223,21 +224,10 @@ def find_detuner_base_addr(player_code: bytes, base_addr: int) -> int:
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--d64", default=None, help="SID-Wizard editor .d64 (auto-fetched if omitted)")
+    add_capture(p)
     p.add_argument("--swm", required=True, help="SWM module to play")
     p.add_argument("--frames", type=int, default=60)
-    p.add_argument("--out", required=True, help="output CSV path")
     p.add_argument("--annotate", action="store_true", help="add SID-Wizard variable names")
-    p.add_argument("--image", default="anarkiwi/asid-vice:latest")
-    p.add_argument("--port", type=int, default=6502)
-    p.add_argument("--idle-timeout", type=float, default=60.0)
-    p.add_argument("--load-timeout", type=float, default=10.0)
-    p.add_argument(
-        "--mute-editor",
-        action="store_true",
-        help="zero $D400-$D418 at the pre-F1 checkpoint",
-    )
-    p.add_argument("-v", "--verbose", action="count", default=0)
     return p.parse_args(argv)
 
 

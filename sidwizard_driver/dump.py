@@ -118,16 +118,7 @@ def decode_dump_file(
     that leak in during container shutdown).
     """
 
-    def _drop_negative(rows):
-        for frame, reg, value in rows:
-            if frame >= 0:
-                yield frame, reg, value
-
-    def _cap(rows, cap):
-        for frame, reg, value in rows:
-            if frame > cap:
-                return
-            yield frame, reg, value
+    from itertools import takewhile
 
     with open(path) as fp:
         records = iter_records(fp)
@@ -136,9 +127,9 @@ def decode_dump_file(
             records, cycles_per_frame=cycles_per_frame, start_cycle=start_cycle
         )
         if drop_pre_anchor and start_cycle > 0:
-            rows = _drop_negative(rows)
+            rows = (row for row in rows if row[0] >= 0)
         if max_frame is not None:
-            rows = _cap(rows, max_frame)
+            rows = takewhile(lambda row: row[0] <= max_frame, rows)
         if dedup:
             rows = dedupe_consecutive(rows)
         return write_csv(rows, out)

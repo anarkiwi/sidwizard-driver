@@ -217,33 +217,14 @@ def test_decode_dump_file_caps_at_max_frame(tmp_path):
     assert lines == ["frame,reg,value", "1,4,1", "2,4,2"]
 
 
-def test_decode_dump_file_keeps_pre_anchor_when_disabled(tmp_path):
+@pytest.mark.parametrize(
+    ("records", "options"),
+    [
+        ("1000 0 0 0 4 1\n5000 0 0 0 4 2\n", dict(start_cycle=6000, drop_pre_anchor=False)),
+        (f"100 0 0 0 4 65\n{PAL_CYCLES_PER_FRAME} 0 0 0 4 65\n", dict(dedup=False)),
+    ],
+)
+def test_keep_both_records(tmp_path, records, options):
     dump = tmp_path / "trace.txt"
-    dump.write_text(
-        "\n".join(
-            [
-                "1000 0 0 0 4 1",
-                "5000 0 0 0 4 2",
-            ]
-        )
-        + "\n"
-    )
-    out = io.StringIO()
-    n = decode_dump_file(str(dump), out, start_cycle=6000, drop_pre_anchor=False)
-    assert n == 2  # pre-anchor row stays
-
-
-def test_decode_dump_file_no_dedup_keeps_all(tmp_path):
-    dump = tmp_path / "trace.txt"
-    dump.write_text(
-        "\n".join(
-            [
-                "100 0 0 0 4 65",
-                f"{PAL_CYCLES_PER_FRAME} 0 0 0 4 65",  # same value, but dedup off
-            ]
-        )
-        + "\n"
-    )
-    out = io.StringIO()
-    n = decode_dump_file(str(dump), out, dedup=False)
-    assert n == 2
+    dump.write_text(records)
+    assert decode_dump_file(str(dump), io.StringIO(), **options) == 2

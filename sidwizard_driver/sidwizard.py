@@ -56,13 +56,20 @@ class Sidwizard:
     def wait_for_startup_menu(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
     ) -> None:
+        self._wait_screen(
+            lambda snap: STARTUP_MENU_MARKER in snap.text(),
+            timeout,
+            poll_interval,
+            f"timed out after {timeout:.0f}s waiting for SID-Wizard startup menu",
+        )
+
+    def _wait_screen(self, ready, timeout, poll_interval, error):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            snap = parse_screen_response(self.bm.screen_get())
-            if STARTUP_MENU_MARKER in snap.text():
+            if ready(parse_screen_response(self.bm.screen_get())):
                 return
             time.sleep(poll_interval)
-        raise SidwizardError(f"timed out after {timeout:.0f}s waiting for SID-Wizard startup menu")
+        raise SidwizardError(error)
 
     def dismiss_startup_menu(self) -> None:  # pragma: no cover - requires live VICE
         self._tap([KEY.RETURN])
@@ -184,8 +191,7 @@ class Sidwizard:
     def _tap(  # pragma: no cover - requires live VICE
         self, keys: list[tuple[int, int]], frames: int = 8, settle: float = 0.2
     ) -> None:
-        # TAP_MODE_FIXED with 8 frames + settle — observed-mode taps
-        # silently miss SID-Wizard's keyscan IRQ under warp.
+        # Hold keys across the SID-Wizard keyscan IRQ under warp.
         self.bm.keymatrix_tap(keys, mode=TAP_MODE_FIXED, frames=frames)
         time.sleep(frames * 0.02 + settle)
 
@@ -283,15 +289,12 @@ class Sidwizard:
     def _wait_for_loadtun_dialog_dismissed(  # pragma: no cover - requires live VICE
         self, timeout: float, poll_interval: float = 0.1
     ) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            snap = parse_screen_response(self.bm.screen_get())
-            if self.FILENAME_DIALOG_PREFIX not in snap.lines()[0]:
-                return
-            time.sleep(poll_interval)
-        raise SidwizardError(
+        self._wait_screen(
+            lambda snap: self.FILENAME_DIALOG_PREFIX not in snap.lines()[0],
+            timeout,
+            poll_interval,
             f"loadtun dialog still visible after {timeout:.1f}s "
-            f"(post-load auto-dismiss did not happen)"
+            f"(post-load auto-dismiss did not happen)",
         )
 
     def cycle(self) -> int:  # pragma: no cover - requires live VICE

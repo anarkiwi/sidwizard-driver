@@ -10,6 +10,7 @@ import tempfile
 
 from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
 
+from .cli import add_capture
 from .dump import PAL_CYCLES_PER_FRAME, decode_dump_file
 from .fetch import fetch_disk1_d64
 from .sidwizard import Sidwizard, SidwizardError
@@ -37,10 +38,9 @@ log = logging.getLogger("sidwizard_driver.capture")
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:  # pragma: no cover - CLI glue
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--d64", help="SID-Wizard editor .d64 (auto-fetched if omitted)")
+    add_capture(p)
     p.add_argument("--swm", help="SWM module to play (required unless --smoke or --dump-only)")
     p.add_argument("--frames", type=int, default=1500, help="number of PAL frames to capture")
-    p.add_argument("--out", required=True, help="output CSV path")
     p.add_argument(
         "--smoke", action="store_true", help="skip SWM load; capture default editor state"
     )
@@ -48,17 +48,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:  # pragma: no cov
     p.add_argument(
         "--no-dedup", action="store_true", help="don't collapse consecutive duplicate writes"
     )
-    p.add_argument("--image", default="anarkiwi/asid-vice:latest")
-    p.add_argument("--port", type=int, default=6502)
-    p.add_argument("--idle-timeout", type=float, default=60.0)
-    p.add_argument("--load-timeout", type=float, default=10.0)
     p.add_argument("--capture-timeout", type=float, default=120.0)
-    p.add_argument(
-        "--mute-editor",
-        action="store_true",
-        help="zero $D400-$D418 at the pre-F1 checkpoint to suppress editor audition residue",
-    )
-    p.add_argument("-v", "--verbose", action="count", default=0)
     return p.parse_args(argv)
 
 
