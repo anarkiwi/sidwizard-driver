@@ -219,16 +219,7 @@ def test_discover_wasjamm_dedupes_duplicate_match():
 def test_discover_wasjamm_rejects_address_outside_editor_range():
     """A pattern match whose encoded address points at ROM/IO must not
     be returned — wasjamm lives in editor RAM. Treat as no match."""
-    size = EDITOR_SCAN_HI - EDITOR_SCAN_LO
-    buf = bytearray(b"\xea" * size)
-    bad_addr = 0xE000  # KERNAL ROM
-    sig = (
-        bytes(WASJAMM_PATTERN_HEAD)
-        + bytes([bad_addr & 0xFF, (bad_addr >> 8) & 0xFF])
-        + bytes(WASJAMM_PATTERN_TAIL)
-    )
-    buf[0x2200 : 0x2200 + len(sig)] = sig
-    sw, _ = _make_sw(bytes(buf))
+    sw, _ = _make_sw(_ram_with_wasjamm(0xE000))
     with pytest.raises(SidwizardError, match="resetJamIns signature not found"):
         sw.discover_wasjamm()
 

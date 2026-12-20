@@ -14,6 +14,7 @@ import tempfile
 
 from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
 
+from .cli import add_vice, configure_logging
 from .fetch import fetch_disk1_d64
 from .sidwizard import Sidwizard, SidwizardError
 
@@ -27,20 +28,12 @@ log = logging.getLogger("sidwizard_driver.smoke")
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--d64", default=None, help="SID-Wizard editor .d64 (auto-fetched if omitted)"
-    )
-    parser.add_argument("--image", default="anarkiwi/asid-vice:latest")
-    parser.add_argument("--port", type=int, default=6502)
+    add_vice(parser)
     parser.add_argument("--no-warp", action="store_true")
-    parser.add_argument("--idle-timeout", type=float, default=60.0)
     parser.add_argument("-v", "--verbose", action="count", default=0)
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose >= 2 else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+    configure_logging(args.verbose)
 
     d64_path = args.d64 or str(fetch_disk1_d64())
     if not os.path.isfile(d64_path):

@@ -1,154 +1,53 @@
-"""Offline tests for the d64 image builder.
-
-Asserts structural invariants we care about. Tests that involve booting
-a Commodore DOS implementation against the produced image (round-trip
-through c1541) live in tests/integration/, not here.
-"""
-
-from __future__ import annotations
+"""SID-Wizard disk interchange tests."""
 
 import pytest
 
-from sidwizard_driver.d64 import (
-    D64_SIZE,
-    PRG_START_TRACK,
-    SECTOR_SIZE,
-    SECTORS_PER_TRACK,
-    _track_sector_offset,
-    build_d64_with_prg,
-)
+from sidwizard_driver.d64 import build_d64_with_prg, write_d64_with_swm
 
 
-def test_image_size_is_174848():
-    img = build_d64_with_prg(b"\x00\x80hello", "TEST")
-    assert len(img) == 174848
-    assert len(img) == D64_SIZE
+@pytest.mark.parametrize("size", [1, 254, 255, 600, 22 * 254, 65536])
+def test_directory_and_sector_chain(size):
+    payload = bytes(i % 251 for i in range(size))
+    image = build_d64_with_prg(payload, "demo.swm", "music", b"42")
+    assert len(image) == 174848
+    bam = image[0x16500:0x16600]
+    assert bam[:3] == bytes([18, 1, 65])
+    assert bam[144:164] == b"MUSIC" + bytes([160]) * 13 + b"42"
+    entry = image[0x16600:0x16620]
+    assert entry[2] == 0x82
+    assert entry[5:21] == b"DEMO.SWM" + bytes([160]) * 8
+    blocks = (size + 253) // 254
+    assert int.from_bytes(entry[30:32], "little") == blocks
+    track, sector = entry[3:5]
+    recovered = bytearray()
+    zones = [21] * 17 + [19] * 7 + [18] * 6 + [17] * 5
+    for _ in range(blocks):
+        assert 1 <= track <= 35 and track != 18
+        assert sector < zones[track - 1]
+        assert not bam[4 * track + 1 + sector // 8] & (1 << (sector % 8))
+        start = 256 * (sum(zones[: track - 1]) + sector)
+        track, sector = image[start : start + 2]
+        recovered.extend(image[start + 2 : start + (256 if track else sector + 1)])
+    assert track == 0
+    assert recovered == payload
 
 
-def test_sectors_per_track_totals_683():
-    assert sum(SECTORS_PER_TRACK) == 683
+def test_swm_path(tmp_path):
+    song = tmp_path / "demo.swm"
+    song.write_bytes(b"song")
+    disk = tmp_path / "disk.d64"
+    assert write_d64_with_swm(str(disk), str(song)) == "DEMO.SWM"
+    assert disk.read_bytes()[0x16605:0x1660D] == b"DEMO.SWM"
 
 
-def test_track_sector_offset_is_monotonic():
-    """Adjacent sectors should be exactly SECTOR_SIZE bytes apart."""
-    prev = _track_sector_offset(1, 0)
-    assert prev == 0
-    for sector in range(1, 21):
-        cur = _track_sector_offset(1, sector)
-        assert cur - prev == SECTOR_SIZE
-        prev = cur
-
-
-def test_track_sector_offset_rejects_invalid():
-    with pytest.raises(ValueError, match="track out of range"):
-        _track_sector_offset(0, 0)
-    with pytest.raises(ValueError, match="track out of range"):
-        _track_sector_offset(36, 0)
-    with pytest.raises(ValueError, match="sector"):
-        _track_sector_offset(1, 21)  # track 1 has 21 sectors (0..20)
-
-
-def test_bam_marks_directory_track_full_and_prg_track_partial():
-    payload = b"\x00\x80" + b"X" * 500  # small but multi-sector
-    img = build_d64_with_prg(payload, "T")
-    bam = img[_track_sector_offset(18, 0) : _track_sector_offset(18, 0) + SECTOR_SIZE]
-
-    # Track 18 (directory) entry: free count must be 0.
-    t18_slot = 4 + (18 - 1) * 4
-    assert bam[t18_slot] == 0
-
-    # Track PRG_START_TRACK: free count should equal sectors_per_track
-    # minus the sectors we used (one sector per 254-byte chunk).
-    sectors_used = (len(payload) + 253) // 254
-    spt = SECTORS_PER_TRACK[PRG_START_TRACK - 1]
-    slot = 4 + (PRG_START_TRACK - 1) * 4
-    assert bam[slot] == spt - sectors_used
-
-
-def test_bam_link_points_to_first_dir_sector():
-    img = build_d64_with_prg(b"\x00\x80hi", "T")
-    bam = img[_track_sector_offset(18, 0) : _track_sector_offset(18, 0) + SECTOR_SIZE]
-    assert bam[0] == 18  # next track = 18
-    assert bam[1] == 1  # next sector = 1 (first dir sector)
-    assert bam[2] == 0x41  # DOS version 'A'
-
-
-def test_directory_entry_has_correct_file_type_and_pointer():
-    img = build_d64_with_prg(b"\x00\x80hi", "MYTUNE")
-    dir_sec = img[_track_sector_offset(18, 1) : _track_sector_offset(18, 1) + SECTOR_SIZE]
-    # First entry begins at offset 2.
-    assert dir_sec[0] == 0  # last directory sector
-    assert dir_sec[1] == 0xFF
-    assert dir_sec[2] == 0x82  # closed PRG
-    assert dir_sec[3] == PRG_START_TRACK
-    assert dir_sec[4] == 0  # PRG_START_SECTOR
-    # Filename is padded with $A0 (shifted space).
-    name = dir_sec[5:21]
-    assert name.startswith(b"MYTUNE")
-    assert all(b == 0xA0 for b in name[6:])
-
-
-def test_directory_filename_uppercased():
-    img = build_d64_with_prg(b"\x00\x80hi", "flashitback")
-    dir_sec = img[_track_sector_offset(18, 1) : _track_sector_offset(18, 1) + SECTOR_SIZE]
-    assert dir_sec[5:16] == b"FLASHITBACK"
-
-
-def test_single_sector_payload_has_correct_terminator():
-    """Last (only) sector: next_track=0, next_sector=len(data)+1."""
-    data = b"\x00\x80" + b"\xab" * 10  # 12 bytes total, fits one sector
-    img = build_d64_with_prg(data, "T")
-    off = _track_sector_offset(PRG_START_TRACK, 0)
-    sector = img[off : off + SECTOR_SIZE]
-    assert sector[0] == 0  # no next track
-    assert sector[1] == len(data) + 1  # last-byte-used + 1
-    assert sector[2 : 2 + len(data)] == data
-
-
-def test_multi_sector_payload_chains_correctly():
-    """A 600-byte payload spans 3 sectors (254 + 254 + 92). First two
-    sectors link to the next on the same track; last sector terminates."""
-    data = bytes(range(256)) * 3  # 768 bytes
-    data = data[:600]
-    img = build_d64_with_prg(data, "T")
-    # Sector 0 of track 17: first chunk.
-    off0 = _track_sector_offset(PRG_START_TRACK, 0)
-    s0 = img[off0 : off0 + SECTOR_SIZE]
-    assert s0[0] == PRG_START_TRACK  # link to same track
-    assert s0[1] == 1  # next sector
-    assert s0[2 : 2 + 254] == data[:254]
-    # Sector 1
-    off1 = _track_sector_offset(PRG_START_TRACK, 1)
-    s1 = img[off1 : off1 + SECTOR_SIZE]
-    assert s1[0] == PRG_START_TRACK
-    assert s1[1] == 2
-    assert s1[2 : 2 + 254] == data[254 : 254 + 254]
-    # Sector 2: last
-    off2 = _track_sector_offset(PRG_START_TRACK, 2)
-    s2 = img[off2 : off2 + SECTOR_SIZE]
-    assert s2[0] == 0
-    assert s2[1] == (600 - 254 * 2) + 1  # bytes in last sector + 1
-    assert s2[2 : 2 + (600 - 254 * 2)] == data[254 * 2 : 600]
-
-
-def test_disk_name_petscii_padded():
-    img = build_d64_with_prg(b"\x00\x80x", "T", disk_name="HELLO")
-    bam = img[_track_sector_offset(18, 0) : _track_sector_offset(18, 0) + SECTOR_SIZE]
-    assert bam[0x90:0x95] == b"HELLO"
-    assert all(b == 0xA0 for b in bam[0x95:0xA0])
-    assert bam[0xA2:0xA4] == b"01"
+def test_invalid_disk_id():
+    with pytest.raises(ValueError):
+        build_d64_with_prg(b"x", "T", disk_id=b"X")
 
 
 def test_rejects_empty_payload():
     with pytest.raises(ValueError, match="empty"):
         build_d64_with_prg(b"", "T")
-
-
-def test_rejects_oversize_payload():
-    # 22 sectors * 254 bytes > 21 sectors available on track 17.
-    too_big = b"\x00\x80" + b"X" * (22 * 254)
-    with pytest.raises(ValueError, match="too large"):
-        build_d64_with_prg(too_big, "T")
 
 
 def test_rejects_non_ascii_filename():

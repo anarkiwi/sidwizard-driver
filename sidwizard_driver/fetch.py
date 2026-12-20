@@ -10,6 +10,8 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+from .cli import configure_logging
+
 log = logging.getLogger(__name__)
 
 SIDWIZARD_TARBALL_URL = (
@@ -110,10 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cache-dir", type=Path, default=None)
     p.add_argument("-v", "--verbose", action="count", default=0)
     args = p.parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose >= 2 else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+    configure_logging(args.verbose)
     path = fetch_disk1_d64(cache_dir=args.cache_dir)
     print(path)
     return 0
