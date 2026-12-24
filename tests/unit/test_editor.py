@@ -1,0 +1,104 @@
+"""Execution synchronization with SID-Wizard 1.94."""
+
+from unittest.mock import MagicMock, call, patch
+
+import pytest
+from vice_driver import KEY
+
+from sidwizard_driver import Sidwizard
+from sidwizard_driver.editor import (
+    RAM_START,
+    Keyboard,
+    SidwizardError,
+    load_target,
+    press,
+    startup_target,
+)
+
+
+def test_startup_branch():
+    """RETURN must branch to the player selection routine."""
+    code = bytes.fromhex("c9 fd f0 0a a9 7f 8d 00 dc ad 01 dc c9 ef a9 00 8d 11 d0 8d 20 d0")
+    assert startup_target(code) == RAM_START + 14
+    with pytest.raises(SidwizardError, match="Invalid SetPlayer"):
+        startup_target(code[:-1])
+    with pytest.raises(SidwizardError, match="found 2"):
+        startup_target(code * 2)
+
+
+def test_unpack_checkpoint():
+    """Resolve the successful branch even when the header contains regex metacharacters."""
+    routine = bytes.fromhex("a2 2e a0 2a a9 00 20 d5 ff 90 02 ea ea 86 f0 84 f1 20 aa bb 20")
+    assert load_target(routine, 0x2A2E) == RAM_START + 20
+    with pytest.raises(SidwizardError, match="Invalid module"):
+        load_target(routine[:-1], 0x2A2E)
+    with pytest.raises(SidwizardError, match="found 0"):
+        load_target(routine, 0x1000)
+
+
+def test_keyboard_dispatch():
+    """Find the scanner before modifier handling and dispatch after TAY."""
+    scan = bytes.fromhex("a9 fe 85 02 20 00 08 a5 02 8d 00 dc a0 00 84 03 c8 84 04 ad 01 dc c9 ff")
+    dispatch = bytes.fromhex("a8 c0 1e f0 01 c0 68 f0 02 c0 7a f0")
+    dialog = bytes.fromhex("a9 ff cd 12 d0 d0 fb a9 00 8d 00 09 20 00 08 20 00 09 ad 00 09 c9 f8")
+    menu = bytes.fromhex("ad 34 12 38 e9 02 8d 35 12 60")
+    keyboard = Keyboard.discover(scan + dispatch + dialog + menu)
+    assert keyboard.menu_cursor == 0x1234
+    assert keyboard.scan == RAM_START
+    assert keyboard.decoded == RAM_START + len(scan) + 1
+    assert keyboard.file_loop == RAM_START + len(scan + dispatch)
+
+
+def test_release_on_failed_dispatch():
+    """An interrupted scan must release the full chord."""
+    monitor = MagicMock()
+    monitor.run_until.return_value = False
+    with pytest.raises(SidwizardError, match="1234"):
+        press(monitor, [KEY.LSHIFT, KEY.F7], 0x1234, 1)
+    assert monitor.method_calls == [
+        call.halted(),
+        call.keymatrix_set([(*KEY.LSHIFT, 1), (*KEY.F7, 1)]),
+        call.run_until(0x1234, timeout=1),
+        call.keymatrix_set([(*KEY.LSHIFT, 0), (*KEY.F7, 0)]),
+    ]
+
+
+def test_repeated_load_waits_for_unpacker():
+    """Reusing a module does not require its author or header to change."""
+    bm = MagicMock()
+    driver = Sidwizard(bm)
+    keyboard = Keyboard(0x2000, 0x2100, 0x2200, 0x2300)
+    bm.mem_get.return_value = bytes.fromhex(
+        "a2 00 a0 40 a9 00 20 d5 ff 90 02 ea ea 86 f0 84 f1 20 aa bb 20"
+    )
+    with (
+        patch.object(Keyboard, "discover", return_value=keyboard),
+        patch.object(driver, "enter_load_menu"),
+        patch.object(driver, "_current_filename_selection", side_effect=["OTHER", "SAME"]),
+        patch.object(driver, "_wait_for_loadtun_dialog_dismissed") as closed,
+    ):
+        driver.load_attached("same.swm", 0x4000)
+    assert [event.args[0] for event in bm.run_until.call_args_list] == [
+        keyboard.scan,
+        keyboard.decoded,
+        keyboard.file_loop,
+        keyboard.scan,
+        keyboard.decoded,
+        RAM_START + 20,
+    ]
+    closed.assert_called_once()
+
+
+def test_missing_file_stops_on_directory_wrap():
+    """Never confirm a selection when the requested file is absent."""
+    driver = Sidwizard(MagicMock())
+    with (
+        patch("sidwizard_driver.sidwizard.load_target"),
+        patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)),
+        patch.object(driver, "enter_load_menu"),
+        patch.object(driver, "_current_filename_selection", side_effect=["A", "B", "A"]),
+        patch.object(driver, "_tap") as tap,
+        pytest.raises(SidwizardError, match="MISSING"),
+    ):
+        driver.load_attached("MISSING.SWM", 0x4000)
+    assert [event.args[0] for event in tap.call_args_list] == [[KEY.CRSRUD], [KEY.CRSRUD]]

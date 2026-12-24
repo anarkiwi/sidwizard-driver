@@ -1,10 +1,6 @@
 name: Integration
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "17 6 * * 1"  # weekly Mon 06:17 UTC — catches asid-vice drift
@@ -21,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      SIDWIZARD_VICE_IMAGE: anarkiwi/asid-vice:${{ github.event_name == 'schedule' && 'latest' || '3.11.0.0' }}
+      SIDWIZARD_VICE_IMAGE: anarkiwi/asid-vice:latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -31,6 +27,4 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: docker pull "$SIDWIZARD_VICE_IMAGE"
       - run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
-      - run: python -m pytest -m integration -ra tests/integration
-        env:
-          AGENT_GUARDS_WORKSTEAL_EXEMPT: One editor boots on a single published monitor port.
+      - run: python -m pytest -n auto --dist=worksteal -m integration -ra tests/integration

@@ -10,9 +10,9 @@ import argparse
 import os
 import sys
 
-from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
+from vice_driver import BinMon, ViceContainerError
 
-from .cli import add_vice, configure_logging, report_error
+from .cli import add_vice, configure_logging, editor_container, report_error
 from .fetch import fetch_disk1_d64
 from .sidwizard import Sidwizard, SidwizardError
 
@@ -32,18 +32,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"not a file: {d64_path}", file=sys.stderr)
         return 2
 
-    container_d64 = "/tmp/sidwizard.d64"
-    mounts = [DiskMount(d64_path, container_d64, read_only=True)]
-    container = ViceContainer(
-        image=args.image,
-        binmon_port=args.port,
-        autostart=container_d64,
-        mounts=mounts,
-        warp=not args.no_warp,
-    )
-
     try:
-        with container:
+        with editor_container(d64_path, args.image, args.port, warp=not args.no_warp) as container:
             with BinMon(*container.binmon_address()) as bm:
                 bm.exit()
                 sw = Sidwizard(bm)

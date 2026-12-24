@@ -7,17 +7,16 @@ import time
 from typing import Optional
 
 from vice_driver import KEY, BinMon, parse_screen_response
-from vice_driver.binmon import TAP_MODE_FIXED
-from vice_driver.expect import Expect, verify
 
 from .d64 import write_d64_with_swm
+from .editor import RAM_START, Keyboard, SidwizardError, load_target, press, reach, startup_target
 
 log = logging.getLogger(__name__)
 
 
 STARTUP_MENU_MARKER = "STARTUP-MENU"
 
-TUNEHEADER_AUTHOR_OFFSET = 0x18
+PLAYER_ENTRY = 0x1003
 
 EDITOR_SCAN_LO = 0x0800
 EDITOR_SCAN_HI = 0xC000
@@ -43,15 +42,12 @@ VOICE_STRIDE = 7
 DEFAULT_VOICE_COUNT = 3
 
 
-class SidwizardError(RuntimeError):
-    """The editor did not reach the requested state."""
-
-
 class Sidwizard:
     """High-level driver for a running SID-Wizard inside asid-vice."""
 
     def __init__(self, bm: BinMon):
         self.bm = bm
+        self._keyboard: Keyboard | None = None
 
     def wait_for_startup_menu(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
@@ -66,17 +62,20 @@ class Sidwizard:
 
     def _wait_screen(self, ready, timeout, poll_interval, error):
         deadline = time.monotonic() + timeout
+        screen = None
         while time.monotonic() < deadline:
             screen = parse_screen_response(self.bm.screen_get())
-            log.debug("Editor screen: %s", screen.text())
             if ready(screen):
                 return
             time.sleep(poll_interval)
-        raise SidwizardError(error)
+        raise SidwizardError(error + (f"\n{screen.text()}" if screen else ""))
 
     def dismiss_startup_menu(self) -> None:  # pragma: no cover - requires live VICE
         """Accept the current startup selection."""
-        self._tap([KEY.RETURN])
+        with self.bm.halted():
+            target = startup_target(self._ram())
+            press(self.bm, [KEY.RETURN], target, 5.0)
+        self.bm.exit()
 
     def wait_for_editor(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
@@ -197,20 +196,48 @@ class Sidwizard:
 
     def play(self) -> None:  # pragma: no cover - requires live VICE
         """Start playback with F1."""
-        self._tap([KEY.F1])
+        self._tap([KEY.F1], until=PLAYER_ENTRY)
 
-    def _tap(  # pragma: no cover - requires live VICE
-        self, keys: list[tuple[int, int]], frames: int = 8, settle: float = 0.2
-    ) -> None:
-        # Hold keys across the SID-Wizard keyscan IRQ under warp.
-        self.bm.keymatrix_tap(keys, mode=TAP_MODE_FIXED, frames=frames)
-        time.sleep(frames * 0.02 + settle)
+    def _ram(self):
+        return self.bm.mem_get(RAM_START, 0xFFFF, bank="ram")
 
-    def enter_load_menu(self) -> None:  # pragma: no cover - requires live VICE
+    @property
+    def keyboard(self) -> Keyboard:
+        """Execution points in the loaded editor's keyboard routines."""
+        if self._keyboard is None:
+            self._keyboard = Keyboard.discover(self._ram())
+        return self._keyboard
+
+    def _tap(self, keys, timeout=5.0, *, until=None):
+        deadline = time.monotonic() + timeout
+        with self.bm.halted():
+            reach(self.bm, self.keyboard.scan, deadline - time.monotonic())
+            press(self.bm, keys, self.keyboard.decoded, deadline - time.monotonic())
+            if until is not None:
+                reach(self.bm, until, deadline - time.monotonic())
+        if self.bm.auto_resume:
+            self.bm.exit()
+
+    def enter_load_menu(
+        self, timeout: float = 10.0
+    ) -> None:  # pragma: no cover - requires live VICE
         """Open the module selection dialog."""
-        self._tap([KEY.LSHIFT, KEY.F7])
-        self._tap([KEY.CRSRUD])
-        self._tap([KEY.RETURN])
+        deadline = time.monotonic() + timeout
+        self._tap([KEY.LSHIFT, KEY.F7], timeout, until=self.keyboard.scan)
+        cursor = self.keyboard.menu_cursor
+        seen = set()
+        # Menu rows start at 3 (Save Tune), followed by Load Tune.
+        while (row := self.bm.mem_get(cursor, cursor)[0]) != 4:
+            if row in seen:
+                raise SidwizardError(f"Load Tune unreachable from menu row {row}")
+            seen.add(row)
+            self._tap([KEY.CRSRUD], deadline - time.monotonic(), until=self.keyboard.scan)
+        self._tap([KEY.RETURN], deadline - time.monotonic(), until=self.keyboard.file_loop)
+        while "NO DISK OR DRIVE PRESENT" in parse_screen_response(self.bm.screen_get()).text():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SidwizardError("No disk or drive present in SID-Wizard")
+            self._tap([KEY.F1], remaining, until=self.keyboard.file_loop)
 
     FILENAME_DIALOG_PREFIX = "FILENAME:"
     FILENAME_DIALOG_SUFFIX_MARKER = "(FILETYPE"
@@ -239,60 +266,32 @@ class Sidwizard:
         max_nav_steps: int = 32,
     ) -> None:
         """Attach a module disk and select its file in the editor."""
-        target = write_d64_with_swm(host_d64_path, swm_path).upper().removesuffix(".SWM")
+        filename = write_d64_with_swm(host_d64_path, swm_path)
         self.bm.attach_drive(container_d64_path, unit=8, drive=0)
 
-        watch_addr = tuneheader + TUNEHEADER_AUTHOR_OFFSET
-        pre_byte = self.bm.mem_get(watch_addr, watch_addr)[0]
+        self.load_attached(filename, tuneheader, load_timeout, max_nav_steps)
 
-        self.enter_load_menu()
+    def load_attached(
+        self, filename: str, tuneheader: int, load_timeout: float = 10.0, max_nav_steps: int = 32
+    ) -> None:
+        """Load a module from the disk already in drive 8."""
+        target = filename.upper().removesuffix(".SWM")
+        unpacked = load_target(self._ram(), tuneheader)
+        self.enter_load_menu(load_timeout)
 
-        deadline = time.monotonic() + load_timeout
-        seen: list[str] = []
+        seen = set()
         for _ in range(max_nav_steps):
             current = self._current_filename_selection()
-            if current is None:
-                if time.monotonic() > deadline:
-                    raise SidwizardError(
-                        f"loadtun dialog did not produce a FILENAME line within {load_timeout:.1f}s"
-                    )
-                time.sleep(0.1)
-                continue
             if current == target:
                 break
-            if seen and current == seen[-1]:
-                raise SidwizardError(
-                    f"loadtun dialog wrapped without finding {target!r}; saw {seen}"
-                )
-            seen.append(current)
-            self._tap([KEY.CRSRUD])
+            if current is None or current in seen:
+                raise SidwizardError(f"Cannot select {target!r} in the file dialog: {current!r}")
+            seen.add(current)
+            self._tap([KEY.CRSRUD], load_timeout, until=self.keyboard.file_loop)
         else:
-            raise SidwizardError(
-                f"loadtun dialog: {max_nav_steps} CRSRDOWN steps did not "
-                f"reach {target!r} (saw {seen + [current]})"
-            )
+            raise SidwizardError(f"Did not find {target!r} in {max_nav_steps} entries")
 
-        self._tap([KEY.RETURN])
-
-        ok, observed = verify(
-            self.bm,
-            Expect(
-                addr=watch_addr,
-                want=lambda b, p=pre_byte: b != p,
-                timeout=load_timeout,
-                poll_interval=0.1,
-            ),
-        )
-        if not ok:
-            raise SidwizardError(
-                f"load did not complete within {load_timeout:.1f}s "
-                f"(TUNEHEADER+${TUNEHEADER_AUTHOR_OFFSET:02X} still "
-                f"${observed:02X}; FILE NOT FOUND or menu desync?)"
-            )
-
-        # The author byte flips when KERNAL.LOAD + depackt finish, but
-        # the file dialog stays up ~0.7s longer; F1 during that window
-        # is consumed by the dialog instead of triggering f1er.
+        self._tap([KEY.RETURN], load_timeout, until=unpacked)
         self._wait_for_loadtun_dialog_dismissed(load_timeout)
 
     def _wait_for_loadtun_dialog_dismissed(  # pragma: no cover - requires live VICE
