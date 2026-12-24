@@ -24,7 +24,7 @@ def _branch(ram: bytes, offset: int) -> int:
     return offset + 1 + int.from_bytes(ram[offset : offset + 1], "little", signed=True)
 
 
-def startup_target(ram: bytes) -> int:
+def startup_target(ram: bytes, *, check=False) -> int:
     """Resolve chRetur's BEQ SetPlayer and verify the screen blanking instructions."""
     test = _unique(
         ram, rb"\xc9\xfd\xf0.\xa9\x7f\x8d\x00\xdc\xad\x01\xdc\xc9\xef", "startup RETURN check"
@@ -32,7 +32,7 @@ def startup_target(ram: bytes) -> int:
     target = _branch(ram, test.start() + 3)
     if not ram.startswith(bytes.fromhex("a9 00 8d 11 d0 8d 20 d0"), target):
         raise SidwizardError("Invalid SetPlayer branch")
-    return RAM_START + target
+    return RAM_START + (test.start() if check else target)
 
 
 def load_target(ram: bytes, header: int) -> int:
@@ -93,3 +93,29 @@ def press(bm, keys, target, timeout):
             reach(bm, target, timeout)
         finally:
             bm.keymatrix_set([(row, col, 0) for row, col in keys])
+
+
+@dataclass(frozen=True)
+class Selector:
+    """Operands of setsele and setfnam in the editor's file selector."""
+
+    count: int
+    window: int
+    filename: int
+    length: int
+
+    @classmethod
+    def discover(cls, ram: bytes):
+        """Resolve file count, active window and filename field operands."""
+        layout = _unique(
+            ram,
+            rb"\xad(..)\xf0.\xa9.\xa2.\x20..\x38\x20..\xa0\x02\xd0."
+            rb"\xa9(.)\x85.\xa9(.)\xa2(.)\xa0\x00\x8c(..)",
+            "directory selection",
+        )
+        return cls(
+            int.from_bytes(layout[1], "little"),
+            int.from_bytes(layout[5], "little"),
+            int.from_bytes(layout[3] + layout[4], "little"),
+            layout[2][0] + 1,
+        )

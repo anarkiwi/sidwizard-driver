@@ -75,4 +75,5 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: docker pull "$SIDWIZARD_VICE_IMAGE"
       - run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - run: python -m sidwizard_driver.fetch
       - run: python -m pytest -n auto --dist=worksteal -m integration -ra tests/integration

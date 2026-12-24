@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Optional
 
-from vice_driver import KEY, BinMon, parse_screen_response
+from vice_driver import KEY, BinMon
+from vice_driver.binmon import MEMSPACE_DRIVE8
+from vice_driver.screen import CHARSET_ROM_LOWER, screencode_to_ascii
 
 from .d64 import write_d64_with_swm
-from .editor import RAM_START, Keyboard, SidwizardError, load_target, press, reach, startup_target
+from .editor import (
+    RAM_START,
+    Keyboard,
+    Selector,
+    SidwizardError,
+    load_target,
+    press,
+    reach,
+    startup_target,
+)
 
 log = logging.getLogger(__name__)
 
-
-STARTUP_MENU_MARKER = "STARTUP-MENU"
 
 PLAYER_ENTRY = 0x1003
 
@@ -52,23 +60,20 @@ class Sidwizard:
     def wait_for_startup_menu(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
     ) -> None:
-        """Wait for the startup menu marker on the emulated screen."""
-        self._wait_screen(
-            lambda snap: STARTUP_MENU_MARKER in snap.text(),
-            timeout,
-            poll_interval,
-            f"timed out after {timeout:.0f}s waiting for SID-Wizard startup menu",
-        )
+        """Stop at the startup keyboard check once its code has unpacked."""
+        del poll_interval
+        self._reach_handler(lambda: startup_target(self._ram(), check=True), timeout)
 
-    def _wait_screen(self, ready, timeout, poll_interval, error):
+    def _reach_handler(self, locate, timeout):  # pragma: no cover - requires live VICE
         deadline = time.monotonic() + timeout
-        screen = None
         while time.monotonic() < deadline:
-            screen = parse_screen_response(self.bm.screen_get())
-            if ready(screen):
-                return
-            time.sleep(poll_interval)
-        raise SidwizardError(error + (f"\n{screen.text()}" if screen else ""))
+            try:
+                check = locate()
+            except SidwizardError:
+                continue
+            reach(self.bm, check, deadline - time.monotonic())
+            return
+        raise SidwizardError("Keyboard handler unavailable")
 
     def dismiss_startup_menu(self) -> None:  # pragma: no cover - requires live VICE
         """Accept the current startup selection."""
@@ -80,19 +85,10 @@ class Sidwizard:
     def wait_for_editor(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
     ) -> int:
-        """Wait for a unique tune header in editor memory."""
-        deadline = time.monotonic() + timeout
-        last_err: Optional[SidwizardError] = None
-        while time.monotonic() < deadline:
-            try:
-                return self.discover_tuneheader()
-            except SidwizardError as e:
-                last_err = e
-                time.sleep(poll_interval)
-        raise SidwizardError(
-            f"timed out after {timeout:.0f}s waiting for editor PRG to load"
-            f" (last signature error: {last_err})"
-        )
+        """Verify the module header at the editor keyboard scan."""
+        del poll_interval
+        self._reach_handler(lambda: self.keyboard.scan, timeout)
+        return self.discover_tuneheader()
 
     def wait_for_idle(  # pragma: no cover - requires live VICE
         self, timeout: float = 60.0, poll_interval: float = 0.5
@@ -232,28 +228,33 @@ class Sidwizard:
                 raise SidwizardError(f"Load Tune unreachable from menu row {row}")
             seen.add(row)
             self._tap([KEY.CRSRUD], deadline - time.monotonic(), until=self.keyboard.scan)
-        self._tap([KEY.RETURN], deadline - time.monotonic(), until=self.keyboard.file_loop)
-        while "NO DISK OR DRIVE PRESENT" in parse_screen_response(self.bm.screen_get()).text():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SidwizardError("No disk or drive present in SID-Wizard")
-            self._tap([KEY.F1], remaining, until=self.keyboard.file_loop)
+        with self.bm.halted():
+            self._tap([KEY.RETURN], deadline - time.monotonic(), until=self.keyboard.file_loop)
+            self._check_directory()
+        if self.bm.auto_resume:
+            self.bm.exit()
 
-    FILENAME_DIALOG_PREFIX = "FILENAME:"
-    FILENAME_DIALOG_SUFFIX_MARKER = "(FILETYPE"
+    def _check_directory(self):
+        """Read the 1541 job slots and KERNAL ST at the selector checkpoint."""
+        jobs = self.bm.mem_get(0, 5, memspace=MEMSPACE_DRIVE8)
+        status = self.bm.mem_get(0x90, 0x90)[0]
+        if any(job & 0x80 for job in jobs) or status & ~0x40:
+            raise SidwizardError(f"Directory I/O failed: ST=${status:02X}, jobs={jobs.hex()}")
 
     def _current_filename_selection(self) -> str | None:
-        snap = parse_screen_response(self.bm.screen_get())
-        row0 = snap.lines()[0]
-        if self.FILENAME_DIALOG_PREFIX not in row0:
+        selector = Selector.discover(self._ram())
+        if (
+            self.bm.mem_get(selector.window, selector.window)[0] != 2
+            or not self.bm.mem_get(selector.count, selector.count)[0]
+        ):
             return None
-        try:
-            after = row0.split(self.FILENAME_DIALOG_PREFIX, 1)[1]
-            before = after.split(self.FILENAME_DIALOG_SUFFIX_MARKER, 1)[0]
-        except IndexError:
-            return None
-        name = before.strip().rstrip(".").strip()
-        return name.upper() if name else None
+        start = selector.filename
+        raw = self.bm.mem_get(start, start + selector.length - 1, bank="ram")
+        return (
+            "".join(screencode_to_ascii(code, CHARSET_ROM_LOWER) for code in raw)
+            .rstrip(" ")
+            .upper()
+        )
 
     # pylint: disable-next=too-many-arguments,too-many-positional-arguments
     def load_swm_via_menu(  # pragma: no cover - requires live VICE
@@ -267,9 +268,22 @@ class Sidwizard:
     ) -> None:
         """Attach a module disk and select its file in the editor."""
         filename = write_d64_with_swm(host_d64_path, swm_path)
-        self.bm.attach_drive(container_d64_path, unit=8, drive=0)
+        self.attach_writable_disk(container_d64_path, load_timeout)
 
         self.load_attached(filename, tuneheader, load_timeout, max_nav_steps)
+
+    def attach_writable_disk(self, path: str, timeout: float = 10.0) -> None:
+        """Wait for the 1541 firmware to observe insertion of a writable D64."""
+        deadline = time.monotonic() + timeout
+        with self.bm.halted():
+            self.bm.attach_drive(path, unit=8, drive=0)
+            for sensor in (0, 0x10):
+                while True:
+                    reach(self.bm, self.keyboard.scan, deadline - time.monotonic())
+                    if self.bm.mem_get(0x1E, 0x1E, memspace=MEMSPACE_DRIVE8)[0] == sensor:
+                        break
+        if self.bm.auto_resume:
+            self.bm.exit()
 
     def load_attached(
         self, filename: str, tuneheader: int, load_timeout: float = 10.0, max_nav_steps: int = 32
@@ -287,23 +301,15 @@ class Sidwizard:
             if current is None or current in seen:
                 raise SidwizardError(f"Cannot select {target!r} in the file dialog: {current!r}")
             seen.add(current)
-            self._tap([KEY.CRSRUD], load_timeout, until=self.keyboard.file_loop)
+            self._tap([KEY.CRSRLR], load_timeout, until=self.keyboard.file_loop)
         else:
             raise SidwizardError(f"Did not find {target!r} in {max_nav_steps} entries")
 
-        self._tap([KEY.RETURN], load_timeout, until=unpacked)
-        self._wait_for_loadtun_dialog_dismissed(load_timeout)
-
-    def _wait_for_loadtun_dialog_dismissed(  # pragma: no cover - requires live VICE
-        self, timeout: float, poll_interval: float = 0.1
-    ) -> None:
-        self._wait_screen(
-            lambda snap: self.FILENAME_DIALOG_PREFIX not in snap.lines()[0],
-            timeout,
-            poll_interval,
-            f"loadtun dialog still visible after {timeout:.1f}s "
-            f"(post-load auto-dismiss did not happen)",
-        )
+        with self.bm.halted():
+            self._tap([KEY.RETURN], load_timeout, until=unpacked)
+            reach(self.bm, self.keyboard.scan, load_timeout)
+        if self.bm.auto_resume:
+            self.bm.exit()
 
     def cycle(self) -> int:  # pragma: no cover - requires live VICE
         """Read the most recent CPU cycle from monitor history."""
@@ -319,6 +325,7 @@ class Sidwizard:
         poll_interval: float = 0.5,
     ) -> tuple[int, int]:
         """Return the starting and ending cycle counts after the requested interval."""
+        del poll_interval
         start = self.cycle()
         target = start + cycle_count
         deadline = time.monotonic() + timeout
@@ -326,7 +333,7 @@ class Sidwizard:
             cur = self.cycle()
             if cur >= target:
                 return start, cur
-            time.sleep(poll_interval)
+
         cur = self.cycle()
         raise SidwizardError(
             f"wait_for_cycles({cycle_count}) timed out after {timeout:.1f}s; "

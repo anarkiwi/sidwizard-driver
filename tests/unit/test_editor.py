@@ -1,3 +1,4 @@
+# pylint: disable=protected-access
 """Execution synchronization with SID-Wizard 1.94."""
 
 from unittest.mock import MagicMock, call, patch
@@ -75,7 +76,6 @@ def test_repeated_load_waits_for_unpacker():
         patch.object(Keyboard, "discover", return_value=keyboard),
         patch.object(driver, "enter_load_menu"),
         patch.object(driver, "_current_filename_selection", side_effect=["OTHER", "SAME"]),
-        patch.object(driver, "_wait_for_loadtun_dialog_dismissed") as closed,
     ):
         driver.load_attached("same.swm", 0x4000)
     assert [event.args[0] for event in bm.run_until.call_args_list] == [
@@ -85,8 +85,8 @@ def test_repeated_load_waits_for_unpacker():
         keyboard.scan,
         keyboard.decoded,
         RAM_START + 20,
+        keyboard.scan,
     ]
-    closed.assert_called_once()
 
 
 def test_missing_file_stops_on_directory_wrap():
@@ -101,4 +101,45 @@ def test_missing_file_stops_on_directory_wrap():
         pytest.raises(SidwizardError, match="MISSING"),
     ):
         driver.load_attached("MISSING.SWM", 0x4000)
-    assert [event.args[0] for event in tap.call_args_list] == [[KEY.CRSRUD], [KEY.CRSRUD]]
+    assert [event.args[0] for event in tap.call_args_list] == [[KEY.CRSRLR], [KEY.CRSRLR]]
+
+
+@pytest.mark.parametrize(
+    "status,jobs", [(0x40, bytes(6)), (0x80, bytes(6)), (0, b"\x80" + bytes(5))]
+)
+def test_directory_io(status, jobs):
+    """EOI is normal, pending jobs and serial errors are not."""
+    bm = MagicMock()
+    bm.mem_get.side_effect = [jobs, bytes([status])]
+    driver = Sidwizard(bm)
+    if status == 0x40:
+        driver._check_directory()
+    else:
+        with pytest.raises(SidwizardError, match="Directory I/O"):
+            driver._check_directory()
+
+
+def test_selector_field():
+    """Use only the active selector's filename field."""
+    layout = bytes.fromhex(
+        "ad 01 30 f0 0e a9 00 a2 04 20 00 12 38 20 00 13 a0 02 d0 0a "
+        "a9 04 85 02 a9 0a a2 04 a0 00 8c 02 30"
+    )
+    bm = MagicMock()
+    driver = Sidwizard(bm)
+    bm.mem_get.side_effect = [layout, b"\x02", b"\x01", b"TEST ", layout, b"\x00"]
+    assert driver._current_filename_selection() == "TEST"
+    assert call.mem_get(0x40A, 0x40E, bank="ram") in bm.method_calls
+    assert driver._current_filename_selection() is None
+
+
+def test_writable_disk_requires_sensor_transition():
+    """A stale high sensor reading cannot confirm a new insertion."""
+    bm = MagicMock()
+    bm.mem_get.side_effect = [b"\x10", b"\x00", b"\x00", b"\x10"]
+    with patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)):
+        driver = Sidwizard(bm)
+        with patch.object(driver, "_ram", return_value=b""):
+            driver.attach_writable_disk("/tmp/check.d64")
+    bm.attach_drive.assert_called_once_with("/tmp/check.d64", unit=8, drive=0)
+    assert bm.run_until.call_count == 4
