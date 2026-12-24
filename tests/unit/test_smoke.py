@@ -3,16 +3,16 @@
 from argparse import Namespace
 from unittest.mock import patch
 
-from sidwizard_driver import cli, smoke
+from sidwizard_driver import cli, smoke, write_d64_with_prg
 
 
 def test_remote_monitor(tmp_path, monkeypatch):
     """Connect to the Docker host on the requested published port."""
     disk = tmp_path / "editor.d64"
-    disk.touch()
+    write_d64_with_prg(str(disk), b"test", "EDITOR")
     monkeypatch.setenv("VICE_DRIVER_HOST", "docker.example")
     with (
-        patch.object(smoke.ViceContainer, "start"),
+        patch.object(cli.ViceContainer, "start"),
         patch.object(smoke, "BinMon") as monitor,
         patch.object(smoke, "Sidwizard") as editor,
     ):
@@ -25,11 +25,15 @@ def test_capture_session(tmp_path, monkeypatch):
     """Mount the editor and workspace and start capture on the published monitor."""
 
     monkeypatch.setenv("VICE_DRIVER_HOST", "docker.example")
+    disk = tmp_path / "editor.d64"
+    write_d64_with_prg(str(disk), b"test", "EDITOR")
+    module = tmp_path / "module.swm"
+    module.write_bytes(b"test")
     args = Namespace(
         image="test",
         port=16502,
-        d64="editor.d64",
-        swm="module.swm",
+        d64=str(disk),
+        swm=str(module),
         idle_timeout=60,
         load_timeout=10,
         mute_editor=True,
@@ -48,15 +52,10 @@ def test_capture_session(tmp_path, monkeypatch):
         monitor.assert_called_once_with("docker.example", 16502)
         container = start.call_args.args[0]
         disk, work = container.mounts
-        assert disk.host_path == args.d64 and disk.read_only
+        assert disk.container_path == container.autostart and disk.read_only
         assert work.host_path == tmp_path and not work.read_only
-        sw.load_swm_via_menu.assert_called_once_with(
-            swm_path=args.swm,
-            host_d64_path=str(tmp_path / "tune.d64"),
-            container_d64_path=f"{work.container_path}/tune.d64",
-            tuneheader=0x4000,
-            load_timeout=10,
-        )
+        assert container.drives[8] == ("1541", str(tmp_path / "tune.d64"))
+        sw.load_attached.assert_called_once_with("MODULE.SWM", 0x4000, 10)
 
 
 def test_boot_shares_deadline_across_menu_and_editor():

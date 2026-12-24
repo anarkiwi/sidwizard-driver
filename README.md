@@ -28,6 +28,15 @@ under `~/.cache/sidwizard-driver/` (override with `--d64 <path>` or
 python -m sidwizard_driver.fetch
 ```
 
+## Editor synchronization
+
+VICE injects the first PRG from the editor disk with the module disk mounted on drive 8 for capture.
+The driver locates SID-Wizard 1.94 keyboard and loader routines in RAM.
+It releases keys when the editor decodes them, checks the file selector after
+directory reads, and waits for the unpacker to return before continuing.
+The first player checkpoint anchors capture. Timeouts bound failed operations.
+Other editor versions may have different code signatures.
+
 ## Usage
 
 Boot smoke:

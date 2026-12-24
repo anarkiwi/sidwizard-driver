@@ -13,13 +13,9 @@ from vice_driver import BinMon, ViceContainerError
 
 from .cli import add_capture, capture_session, configure_logging, report_error
 from .fetch import fetch_disk1_d64
-from .sidwizard import SidwizardError
+from .sidwizard import PLAYER_ENTRY, SidwizardError
 
 log = logging.getLogger("sidwizard_driver.ghost_dump")
-
-
-# Player jump table: $1000=INITER, $1003=PLAYER (per-frame entry).
-PLAYER_ENTRY = 0x1003
 
 
 # Zero-page region covering per-voice ghost-register blocks plus
@@ -229,7 +225,7 @@ def _discover_selfmod_addrs(bm: BinMon) -> tuple[int, int, int]:
     handles the live ``BinMon`` read.
 
     Must be called while VICE is halted (typical caller is
-    ``_dump_loop`` between the first ``run_until_pc`` and the first ZP
+    ``_dump_loop`` at the first player entry before the ZP
     capture).
     """
     code = bm.mem_get(SELFMOD_SCAN_START, SELFMOD_SCAN_START + SELFMOD_SCAN_LEN - 1)
@@ -243,7 +239,7 @@ def _discover_detuner_addrs(bm: BinMon) -> tuple[int, int, int]:
     :func:`find_detuner_base_addr`.
 
     Must be called while VICE is halted (typical caller is
-    ``_dump_loop`` between the first ``run_until_pc`` and the first ZP
+    ``_dump_loop`` at the first player entry before the ZP
     capture).
     """
     code = bm.mem_get(SELFMOD_SCAN_START, SELFMOD_SCAN_START + SELFMOD_SCAN_LEN - 1)
@@ -284,7 +280,8 @@ def _dump_loop(bm: BinMon, frames: int) -> tuple[
     selfmod_addrs: "tuple[int, int, int] | None" = None
     detuner_addrs: "tuple[int, int, int] | None" = None
     for frame in range(frames):
-        bm.run_until_pc(PLAYER_ENTRY)
+        if frame and not bm.run_until(PLAYER_ENTRY):
+            raise SidwizardError(f"Player stopped before tick {frame}")
         with bm.halted():
             if selfmod_addrs is None:
                 selfmod_addrs = _discover_selfmod_addrs(bm)

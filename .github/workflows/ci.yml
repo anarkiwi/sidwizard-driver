@@ -60,3 +60,20 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SIDWIZARD_VICE_IMAGE: anarkiwi/asid-vice:3.11.0.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: docker pull "$SIDWIZARD_VICE_IMAGE"
+      - run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - run: python -m sidwizard_driver.fetch
+      - run: python -m pytest -n auto --dist=worksteal -m integration -ra tests/integration

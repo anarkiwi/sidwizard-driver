@@ -155,8 +155,9 @@ class _FakeBinMon:
         self.mem_calls: list[tuple[int, int]] = []
         self.halted_calls = 0
 
-    def run_until_pc(self, target):
+    def run_until(self, target):
         self.pc_targets.append(target)
+        return True
 
     @contextmanager
     def halted(self):
@@ -412,7 +413,7 @@ def test_dump_loop_halts_at_player_entry_each_frame():
         det_addrs,
         det_snaps,
     ) = _dump_loop(bm, frames=3)
-    assert bm.pc_targets == [PLAYER_ENTRY, PLAYER_ENTRY, PLAYER_ENTRY]
+    assert bm.pc_targets == [PLAYER_ENTRY, PLAYER_ENTRY]
     assert bm.halted_calls == 3
     assert sm_addrs == expected_sm
     assert det_addrs == expected_det
