@@ -13,4 +13,4 @@ __all__ = [
     "write_d64_with_swm",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.6.0"

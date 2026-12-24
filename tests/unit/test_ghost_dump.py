@@ -487,8 +487,7 @@ def test_write_csv_with_selfmod_appends_three_rows_per_frame(tmp_path):
         snaps,
         str(out),
         annotate=True,
-        selfmod_addrs=selfmod_addrs,
-        selfmod_snapshots=selfmod_snaps,
+        selfmod=(selfmod_addrs, selfmod_snaps),
     )
     expected_per_frame = width + len(SELFMOD_LABELS)
     assert rows == 2 * expected_per_frame
@@ -523,8 +522,7 @@ def test_write_csv_with_selfmod_no_annotate_omits_label(tmp_path):
         snaps,
         str(out),
         annotate=False,
-        selfmod_addrs=selfmod_addrs,
-        selfmod_snapshots=selfmod_snaps,
+        selfmod=(selfmod_addrs, selfmod_snaps),
     )
     with open(out, newline="") as fp:
         body = list(csv.reader(fp))[1:]
@@ -551,10 +549,8 @@ def test_write_csv_with_detuner_appends_three_more_rows_per_frame(tmp_path):
         snaps,
         str(out),
         annotate=True,
-        selfmod_addrs=selfmod_addrs,
-        selfmod_snapshots=selfmod_snaps,
-        detuner_addrs=detuner_addrs,
-        detuner_snapshots=detuner_snaps,
+        selfmod=(selfmod_addrs, selfmod_snaps),
+        detuner=(detuner_addrs, detuner_snaps),
     )
     expected_per_frame = width + len(SELFMOD_LABELS) + len(DETUNER_LABELS)
     assert rows == 2 * expected_per_frame
@@ -590,8 +586,7 @@ def test_write_csv_detuner_only_without_selfmod(tmp_path):
         snaps,
         str(out),
         annotate=True,
-        detuner_addrs=detuner_addrs,
-        detuner_snapshots=detuner_snaps,
+        detuner=(detuner_addrs, detuner_snaps),
     )
     assert rows == width + len(DETUNER_LABELS)
     with open(out, newline="") as fp:

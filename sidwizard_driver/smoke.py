@@ -7,26 +7,18 @@ discovers TUNEHEADER, prints it. Does not load an SWM or capture writes.
 from __future__ import annotations
 
 import argparse
-import logging
 import os
 import sys
-import tempfile
 
 from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
 
-from .cli import add_vice, configure_logging
+from .cli import add_vice, configure_logging, report_error
 from .fetch import fetch_disk1_d64
 from .sidwizard import Sidwizard, SidwizardError
 
-# anarkiwi/asid-vice's x64sc writes its log to $HOME/.local/state/vice,
-# which doesn't exist in the image; without a writable bind mount here the
-# process exits before binding the binmon port.
-VICE_STATE_DIR = "/root/.local/state/vice"
-
-log = logging.getLogger("sidwizard_driver.smoke")
-
 
 def main(argv: list[str] | None = None) -> int:
+    """Boot SID-Wizard and print the tune header address."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_vice(parser)
     parser.add_argument("--no-warp", action="store_true")
@@ -41,11 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     container_d64 = "/tmp/sidwizard.d64"
-    vice_state = tempfile.mkdtemp(prefix="sidwizard-driver-vice-")
-    mounts = [
-        DiskMount(host_path=d64_path, container_path=container_d64, read_only=True),
-        DiskMount(host_path=vice_state, container_path=VICE_STATE_DIR, read_only=False),
-    ]
+    mounts = [DiskMount(d64_path, container_d64, read_only=True)]
     container = ViceContainer(
         image=args.image,
         binmon_port=args.port,
@@ -56,18 +44,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with container:
-            with BinMon(port=args.port) as bm:
+            with BinMon(*container.binmon_address()) as bm:
                 bm.exit()
                 sw = Sidwizard(bm)
                 tuneheader = sw.wait_for_idle(timeout=args.idle_timeout)
                 print(f"SID-Wizard booted; TUNEHEADER = ${tuneheader:04X}")
                 return 0
-    except ViceContainerError as e:
-        print(f"VICE container error: {e}", file=sys.stderr)
-        return 4
-    except SidwizardError as e:
-        print(f"SID-Wizard error: {e}", file=sys.stderr)
-        return 5
+    except (ViceContainerError, SidwizardError) as error:
+        return report_error(error)
 
 
 if __name__ == "__main__":

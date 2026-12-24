@@ -9,11 +9,11 @@ import os
 import sys
 import tempfile
 
-from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
+from vice_driver import BinMon, ViceContainerError
 
-from .cli import add_capture
+from .cli import add_capture, capture_session, configure_logging, report_error
 from .fetch import fetch_disk1_d64
-from .sidwizard import Sidwizard, SidwizardError
+from .sidwizard import SidwizardError
 
 log = logging.getLogger("sidwizard_driver.ghost_dump")
 
@@ -21,8 +21,6 @@ log = logging.getLogger("sidwizard_driver.ghost_dump")
 # Player jump table: $1000=INITER, $1003=PLAYER (per-frame entry).
 PLAYER_ENTRY = 0x1003
 
-# anarkiwi/asid-vice's x64sc needs a writable $HOME/.local/state/vice.
-VICE_STATE_DIR = "/root/.local/state/vice"
 
 # Zero-page region covering per-voice ghost-register blocks plus
 # FREQMOD/vibrato state. Over-dumps a bit ($10..$80, ~0x71 bytes/frame).
@@ -91,6 +89,7 @@ N_VOICES = 3
 
 
 def annotated_name(addr: int) -> str:
+    """Label a known player address with its voice index."""
     for base, name in PLAYER_ZP_LABELS.items():
         for v in range(N_VOICES):
             if base + v * PER_VOICE_STRIDE == addr:
@@ -130,15 +129,8 @@ def find_filter_selfmod_addrs(player_code: bytes, base_addr: int) -> tuple[int, 
     """
     for i in range(len(player_code) - 17):
         if (
-            player_code[i] == 0xE0  # cpx #imm
-            and player_code[i + 2] == 0xD0  # bne rel
-            and player_code[i + 4] == 0xA0  # ldy #imm
-            and player_code[i + 6] == 0xB1  # lda (zp),y
-            and player_code[i + 8] == 0x30  # bmi rel
-            and player_code[i + 10] == 0xC8  # iny
-            and player_code[i + 11] == 0xC9  # cmp #imm
-            and player_code[i + 13] == 0xF0  # beq rel
-            and player_code[i + 15] == 0xEE  # inc abs
+            player_code[i : i + 11 : 2] == b"\xe0\xd0\xa0\xb1\x30\xc8"
+            and player_code[i + 11 : i + 16 : 2] == b"\xc9\xf0\xee"
         ):
             fltctrl = base_addr + i + 1
             fltposi = base_addr + i + 5
@@ -191,7 +183,7 @@ def find_detuner_base_addr(player_code: bytes, base_addr: int) -> int:
     #               pitchShiftLo,X before the SID store)
     #   $9D = sta abs,X  (exported build stores directly to SIDG.FREQ+0)
     # ADDFREQ's continuation is $95 (sta zp,X) — rejected.
-    WRPITCH_CONTINUATIONS = (0x08, 0x9D)
+    continuations = (0x08, 0x9D)
     for i in range(len(player_code) - 5):
         if not (player_code[i] == 0xB5 and player_code[i + 1] == 0x10):
             continue
@@ -200,12 +192,12 @@ def find_detuner_base_addr(player_code: bytes, base_addr: int) -> int:
             if i + 5 >= len(player_code):
                 continue
             cont = player_code[i + 5]
-            if cont in WRPITCH_CONTINUATIONS:
+            if cont in continuations:
                 detuner_addr = player_code[i + 3] | (player_code[i + 4] << 8)
                 return detuner_addr
         elif opcode == 0x75:  # adc zp,X — 2-byte instruction
             cont = player_code[i + 4]
-            if cont in WRPITCH_CONTINUATIONS:
+            if cont in continuations:
                 detuner_zp = player_code[i + 3]
                 # CONST_VAR lives above the per-voice VARIABLES block
                 # ($10..$5F) — reject low-ZP false positives.
@@ -218,7 +210,7 @@ def find_detuner_base_addr(player_code: bytes, base_addr: int) -> int:
                     f"offset ${base_addr + i:04X}"
                 )
     raise ValueError(
-        "WRPITCH (lda FREQLO; adc DETUNER; php|sta-abs) signature " "not found in player code"
+        "WRPITCH (lda FREQLO; adc DETUNER; php|sta-abs) signature not found in player code"
     )
 
 
@@ -313,64 +305,47 @@ def _dump_loop(bm: BinMon, frames: int) -> tuple[
     )
 
 
+def _extra_rows(groups, index):
+    """Yield the optional player operands for one frame."""
+    for (addresses, snapshots), labels in groups:
+        yield from zip(addresses, snapshots[index], labels, strict=True)
+
+
 def _write_csv(
     zp_snapshots: list[tuple[int, bytes]],
     out_path: str,
     annotate: bool,
-    selfmod_addrs: "tuple[int, int, int] | None" = None,
-    selfmod_snapshots: "list[bytes] | None" = None,
-    detuner_addrs: "tuple[int, int, int] | None" = None,
-    detuner_snapshots: "list[bytes] | None" = None,
+    *,
+    selfmod=None,
+    detuner=None,
 ) -> int:
     """Write the per-frame ghost dump to CSV.
 
-    Each frame produces (ZP-byte-count) rows for the ZP window plus,
-    when ``selfmod_addrs`` is provided, three additional rows for the
-    FLTCTRL / FLTPOSI / CWEPCNT player-code operand bytes. When
-    ``detuner_addrs`` is provided, three more rows for the per-voice
-    DETUNER ZP values. All extra rows use the same
-    ``frame,addr,value[,label]`` schema as the ZP rows.
+    Each optional group pairs three addresses with per-frame bytes.
     """
+    groups = [
+        (group, labels)
+        for group, labels in ((selfmod, SELFMOD_LABELS), (detuner, DETUNER_LABELS))
+        if group is not None and group[0] is not None
+    ]
     rows = 0
-    with open(out_path, "w", newline="") as fp:
-        w = csv.writer(fp)
-        header = ["frame", "addr", "value"]
-        if annotate:
-            header.append("label")
-        w.writerow(header)
-        for snap_idx, (frame, data) in enumerate(zp_snapshots):
-            for i, val in enumerate(data):
-                addr = ZP_DUMP_START + i
-                row: list[object] = [frame, addr, val]
-                if annotate:
-                    row.append(annotated_name(addr))
-                w.writerow(row)
+    with open(out_path, "w", encoding="utf-8", newline="") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(["frame", "addr", "value"] + (["label"] if annotate else []))
+        for index, (frame, data) in enumerate(zp_snapshots):
+            for addr, value in enumerate(data, ZP_DUMP_START):
+                writer.writerow([frame, addr, value] + ([annotated_name(addr)] if annotate else []))
+            rows += len(data)
+            for addr, value, label in _extra_rows(groups, index):
+                writer.writerow([frame, addr, value] + ([label] if annotate else []))
                 rows += 1
-            if selfmod_addrs is not None and selfmod_snapshots is not None:
-                sm_bytes = selfmod_snapshots[snap_idx]
-                for addr, val, label in zip(selfmod_addrs, sm_bytes, SELFMOD_LABELS, strict=True):
-                    row = [frame, addr, val]
-                    if annotate:
-                        row.append(label)
-                    w.writerow(row)
-                    rows += 1
-            if detuner_addrs is not None and detuner_snapshots is not None:
-                det_bytes = detuner_snapshots[snap_idx]
-                for addr, val, label in zip(detuner_addrs, det_bytes, DETUNER_LABELS, strict=True):
-                    row = [frame, addr, val]
-                    if annotate:
-                        row.append(label)
-                    w.writerow(row)
-                    rows += 1
     return rows
 
 
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - live VICE
+    """Run the capture command."""
     args = _parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose >= 2 else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+    configure_logging(args.verbose)
 
     if not args.d64:
         args.d64 = str(fetch_disk1_d64())
@@ -382,84 +357,27 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - live VICE
         return 2
 
     host_work_dir = tempfile.mkdtemp(prefix="sidwizard-driver-ghost-")
-    container_work_dir = "/tmp/sidwizard-driver"
-    host_swm_d64 = os.path.join(host_work_dir, "tune.d64")
-    container_swm_d64 = f"{container_work_dir}/tune.d64"
-    container_d64 = "/tmp/sidwizard-editor.d64"
-    host_vice_state = tempfile.mkdtemp(prefix="sidwizard-driver-ghost-vice-")
-
-    mounts = [
-        DiskMount(host_path=args.d64, container_path=container_d64, read_only=True),
-        DiskMount(host_path=host_work_dir, container_path=container_work_dir, read_only=False),
-        DiskMount(host_path=host_vice_state, container_path=VICE_STATE_DIR, read_only=False),
-    ]
-    container = ViceContainer(
-        image=args.image,
-        binmon_port=args.port,
-        autostart=container_d64,
-        mounts=mounts,
-        warp=True,
-    )
-
     try:
-        with container:
-            with BinMon(port=args.port) as bm:
-                bm.exit()
-                sw = Sidwizard(bm)
-                tuneheader = sw.wait_for_idle(timeout=args.idle_timeout)
-                log.info("TUNEHEADER = $%04X", tuneheader)
-
-                sw.load_swm_via_menu(
-                    swm_path=args.swm,
-                    host_d64_path=host_swm_d64,
-                    container_d64_path=container_swm_d64,
-                    tuneheader=tuneheader,
-                    load_timeout=args.load_timeout,
+        with capture_session(args, host_work_dir) as (sw, _):
+            zp_snapshots, selfmod_addrs, selfmod_snapshots, detuner_addrs, detuner_snapshots = (
+                _dump_loop(sw.bm, args.frames)
+            )
+            if selfmod_addrs is not None:
+                log.info(
+                    "filter self-mod addrs: FLTCTRL=$%04X FLTPOSI=$%04X CWEPCNT=$%04X",
+                    *selfmod_addrs,
                 )
-
-                # Pre-arm a stop-on-hit checkpoint at PLAYER_ENTRY before
-                # F1 so we halt on the first $1003 dispatch (song frame 0)
-                # rather than letting warp run dozens of frames first.
-                pre_cp = bm.checkpoint_set(PLAYER_ENTRY, stop_when_hit=True)
-                sw.play()
-
-                if args.mute_editor:
-                    sw.clear_sid_registers()
-                bm.checkpoint_delete(pre_cp.checknum)
-
-                (
-                    zp_snapshots,
-                    selfmod_addrs,
-                    selfmod_snapshots,
-                    detuner_addrs,
-                    detuner_snapshots,
-                ) = _dump_loop(bm, args.frames)
-                if selfmod_addrs is not None:
-                    log.info(
-                        "filter self-mod addrs: FLTCTRL=$%04X FLTPOSI=$%04X " "CWEPCNT=$%04X",
-                        *selfmod_addrs,
-                    )
-                if detuner_addrs is not None:
-                    log.info(
-                        "DETUNER ZP addrs: v0=$%02X v1=$%02X v2=$%02X",
-                        *detuner_addrs,
-                    )
-
-    except ViceContainerError as e:
-        print(f"VICE container error: {e}", file=sys.stderr)
-        return 4
-    except SidwizardError as e:
-        print(f"SID-Wizard error: {e}", file=sys.stderr)
-        return 5
+            if detuner_addrs is not None:
+                log.info("DETUNER ZP addrs: v0=$%02X v1=$%02X v2=$%02X", *detuner_addrs)
+    except (ViceContainerError, SidwizardError) as error:
+        return report_error(error)
 
     rows = _write_csv(
         zp_snapshots,
         args.out,
         annotate=args.annotate,
-        selfmod_addrs=selfmod_addrs,
-        selfmod_snapshots=selfmod_snapshots,
-        detuner_addrs=detuner_addrs,
-        detuner_snapshots=detuner_snapshots,
+        selfmod=(selfmod_addrs, selfmod_snapshots),
+        detuner=(detuner_addrs, detuner_snapshots),
     )
     print(f"wrote {rows} rows to {args.out} (workdir preserved at {host_work_dir})")
     return 0

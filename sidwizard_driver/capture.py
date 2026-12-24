@@ -8,18 +8,15 @@ import os
 import sys
 import tempfile
 
-from vice_driver import BinMon, DiskMount, ViceContainer, ViceContainerError
+from vice_driver import ViceContainerError
 
-from .cli import add_capture
+from .cli import add_capture, capture_session, configure_logging, report_error
 from .dump import PAL_CYCLES_PER_FRAME, decode_dump_file
 from .fetch import fetch_disk1_d64
-from .sidwizard import Sidwizard, SidwizardError
+from .sidwizard import SidwizardError
 
 # SWM header: 2-byte PRG load address + 4-byte magic + framespeed byte at +4.
 SWM_FRAMESPEED_OFFSET = 2 + 0x04
-
-# anarkiwi/asid-vice's x64sc needs a writable $HOME/.local/state/vice.
-VICE_STATE_DIR = "/root/.local/state/vice"
 
 
 def _read_swm_framespeed(swm_path: str) -> int:
@@ -55,16 +52,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:  # pragma: no cov
 def _decode_to_csv(
     dump_path: str, out_path: str, dedup: bool
 ) -> int:  # pragma: no cover - CLI glue
-    with open(out_path, "w", newline="") as fp:
+    with open(out_path, "w", encoding="utf-8", newline="") as fp:
         return decode_dump_file(dump_path, fp, dedup=dedup)
 
 
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CLI entry point
+    """Run the capture command."""
     args = _parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose >= 2 else logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+    configure_logging(args.verbose)
 
     if args.dump_only:
         if not os.path.isfile(args.dump_only):
@@ -93,77 +88,25 @@ def _run_live(args: argparse.Namespace) -> int:  # pragma: no cover - requires l
         return 2
 
     host_work_dir = tempfile.mkdtemp(prefix="sidwizard-driver-")
-    container_work_dir = "/tmp/sidwizard-driver"
     host_dump = os.path.join(host_work_dir, "trace.txt")
-    container_dump = f"{container_work_dir}/trace.txt"
-    host_swm_d64 = os.path.join(host_work_dir, "tune.d64")
-    container_swm_d64 = f"{container_work_dir}/tune.d64"
-    host_vice_state = tempfile.mkdtemp(prefix="sidwizard-driver-vice-")
-
-    container_d64 = "/tmp/sidwizard-editor.d64"
-
-    mounts = [
-        DiskMount(host_path=args.d64, container_path=container_d64, read_only=True),
-        DiskMount(host_path=host_work_dir, container_path=container_work_dir, read_only=False),
-        DiskMount(host_path=host_vice_state, container_path=VICE_STATE_DIR, read_only=False),
-    ]
-    container = ViceContainer(
-        image=args.image,
-        binmon_port=args.port,
-        autostart=container_d64,
-        mounts=mounts,
-        warp=True,
-        sounddev="dump",
-        sounddump_path=container_dump,
-    )
-
     framespeed = _read_swm_framespeed(args.swm) if args.swm else 1
     cycles_per_frame = PAL_CYCLES_PER_FRAME // framespeed
-    target_cycles = args.frames * cycles_per_frame
-
-    start_cycle = 0
     try:
-        with container:
-            with BinMon(port=args.port) as bm:
-                bm.exit()
-                sw = Sidwizard(bm)
-                tuneheader = sw.wait_for_idle(timeout=args.idle_timeout)
-                log.info("TUNEHEADER = $%04X", tuneheader)
-
-                if args.swm:
-                    sw.load_swm_via_menu(
-                        swm_path=args.swm,
-                        host_d64_path=host_swm_d64,
-                        container_d64_path=container_swm_d64,
-                        tuneheader=tuneheader,
-                        load_timeout=args.load_timeout,
-                    )
-
-                # Pre-arm a stop-on-hit checkpoint at $1003 (PLAYER
-                # dispatch) BEFORE F1, so frame 0 anchors to the first
-                # player tick instead of to the keypress (~0.5s of menu
-                # IRQ state).
-                pre_cp = bm.checkpoint_set(0x1003, stop_when_hit=True)
-                sw.play()
-
-                start_cycle = sw.cycle()
-                if args.mute_editor:
-                    sw.clear_sid_registers()
-                bm.checkpoint_delete(pre_cp.checknum)
-                _, end_cycle = sw.wait_for_cycles(target_cycles, timeout=args.capture_timeout)
-                log.info("captured %d cycles", end_cycle - start_cycle)
-    except ViceContainerError as e:
-        print(f"VICE container error: {e}", file=sys.stderr)
-        return 4
-    except SidwizardError as e:
-        print(f"SID-Wizard error: {e}", file=sys.stderr)
-        return 5
+        with capture_session(
+            args, host_work_dir, sounddev="dump", sounddump_path="/tmp/sidwizard-driver/trace.txt"
+        ) as (sw, start_cycle):
+            _, end_cycle = sw.wait_for_cycles(
+                args.frames * cycles_per_frame, timeout=args.capture_timeout
+            )
+            log.info("captured %d cycles", end_cycle - start_cycle)
+    except (ViceContainerError, SidwizardError) as error:
+        return report_error(error)
 
     if not os.path.isfile(host_dump):
         print(f"no dump file produced at {host_dump}", file=sys.stderr)
         return 6
 
-    with open(args.out, "w", newline="") as fp:
+    with open(args.out, "w", encoding="utf-8", newline="") as fp:
         n = decode_dump_file(
             host_dump,
             fp,

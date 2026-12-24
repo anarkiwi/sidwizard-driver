@@ -44,7 +44,7 @@ DEFAULT_VOICE_COUNT = 3
 
 
 class SidwizardError(RuntimeError):
-    pass
+    """The editor did not reach the requested state."""
 
 
 class Sidwizard:
@@ -56,6 +56,7 @@ class Sidwizard:
     def wait_for_startup_menu(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
     ) -> None:
+        """Wait for the startup menu marker on the emulated screen."""
         self._wait_screen(
             lambda snap: STARTUP_MENU_MARKER in snap.text(),
             timeout,
@@ -66,17 +67,21 @@ class Sidwizard:
     def _wait_screen(self, ready, timeout, poll_interval, error):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if ready(parse_screen_response(self.bm.screen_get())):
+            screen = parse_screen_response(self.bm.screen_get())
+            log.debug("Editor screen: %s", screen.text())
+            if ready(screen):
                 return
             time.sleep(poll_interval)
         raise SidwizardError(error)
 
     def dismiss_startup_menu(self) -> None:  # pragma: no cover - requires live VICE
+        """Accept the current startup selection."""
         self._tap([KEY.RETURN])
 
     def wait_for_editor(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
     ) -> int:
+        """Wait for a unique tune header in editor memory."""
         deadline = time.monotonic() + timeout
         last_err: Optional[SidwizardError] = None
         while time.monotonic() < deadline:
@@ -93,12 +98,16 @@ class Sidwizard:
     def wait_for_idle(  # pragma: no cover - requires live VICE
         self, timeout: float = 60.0, poll_interval: float = 0.5
     ) -> int:
-        half = timeout / 2
-        self.wait_for_startup_menu(timeout=half, poll_interval=poll_interval)
+        """Boot the editor within one shared deadline and return the tune header address."""
+        deadline = time.monotonic() + timeout
+        self.wait_for_startup_menu(timeout=timeout, poll_interval=poll_interval)
         self.dismiss_startup_menu()
-        return self.wait_for_editor(timeout=half, poll_interval=poll_interval)
+        return self.wait_for_editor(
+            timeout=max(0.0, deadline - time.monotonic()), poll_interval=poll_interval
+        )
 
     def discover_tuneheader(self) -> int:
+        """Locate the tune header using the load routine and module signature."""
         ram = self.bm.mem_get(EDITOR_SCAN_LO, EDITOR_SCAN_HI - 1)
         candidates: list[int] = []
         for i in range(len(ram) - (4 + len(LOADTUN_TAIL)) + 1):
@@ -135,6 +144,7 @@ class Sidwizard:
         )
 
     def discover_wasjamm(self) -> int:
+        """Locate the per-voice jam state in editor memory."""
         ram = self.bm.mem_get(EDITOR_SCAN_LO, EDITOR_SCAN_HI - 1)
         head = WASJAMM_PATTERN_HEAD
         tail = WASJAMM_PATTERN_TAIL
@@ -186,6 +196,7 @@ class Sidwizard:
         return wasjamm
 
     def play(self) -> None:  # pragma: no cover - requires live VICE
+        """Start playback with F1."""
         self._tap([KEY.F1])
 
     def _tap(  # pragma: no cover - requires live VICE
@@ -196,6 +207,7 @@ class Sidwizard:
         time.sleep(frames * 0.02 + settle)
 
     def enter_load_menu(self) -> None:  # pragma: no cover - requires live VICE
+        """Open the module selection dialog."""
         self._tap([KEY.LSHIFT, KEY.F7])
         self._tap([KEY.CRSRUD])
         self._tap([KEY.RETURN])
@@ -216,6 +228,7 @@ class Sidwizard:
         name = before.strip().rstrip(".").strip()
         return name.upper() if name else None
 
+    # pylint: disable-next=too-many-arguments,too-many-positional-arguments
     def load_swm_via_menu(  # pragma: no cover - requires live VICE
         self,
         swm_path: str,
@@ -225,12 +238,9 @@ class Sidwizard:
         load_timeout: float = 10.0,
         max_nav_steps: int = 32,
     ) -> None:
-        on_disk_name = write_d64_with_swm(host_d64_path, swm_path)
+        """Attach a module disk and select its file in the editor."""
+        target = write_d64_with_swm(host_d64_path, swm_path).upper().removesuffix(".SWM")
         self.bm.attach_drive(container_d64_path, unit=8, drive=0)
-
-        target = on_disk_name.upper()
-        if target.endswith(".SWM"):
-            target = target[:-4]
 
         watch_addr = tuneheader + TUNEHEADER_AUTHOR_OFFSET
         pre_byte = self.bm.mem_get(watch_addr, watch_addr)[0]
@@ -239,7 +249,6 @@ class Sidwizard:
 
         deadline = time.monotonic() + load_timeout
         seen: list[str] = []
-        current = self._current_filename_selection()
         for _ in range(max_nav_steps):
             current = self._current_filename_selection()
             if current is None:
@@ -298,6 +307,7 @@ class Sidwizard:
         )
 
     def cycle(self) -> int:  # pragma: no cover - requires live VICE
+        """Read the most recent CPU cycle from monitor history."""
         history = self.bm.cpuhistory_get(count=1)
         if not history:
             raise SidwizardError("cpuhistory_get returned empty list")
@@ -309,6 +319,7 @@ class Sidwizard:
         timeout: float = 120.0,
         poll_interval: float = 0.5,
     ) -> tuple[int, int]:
+        """Return the starting and ending cycle counts after the requested interval."""
         start = self.cycle()
         target = start + cycle_count
         deadline = time.monotonic() + timeout
