@@ -20,6 +20,8 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      SIDWIZARD_VICE_IMAGE: anarkiwi/asid-vice:${{ github.event_name == 'schedule' && 'latest' || '3.11.0.0' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -27,6 +29,8 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: docker pull anarkiwi/asid-vice:latest
+      - run: docker pull "$SIDWIZARD_VICE_IMAGE"
       - run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
       - run: python -m pytest -m integration -ra tests/integration
+        env:
+          AGENT_GUARDS_WORKSTEAL_EXEMPT: One editor boots on a single published monitor port.

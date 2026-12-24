@@ -15,8 +15,10 @@ Built on [vice-driver](https://pypi.org/project/vice-driver/).
 pip install sidwizard-driver
 ```
 
-Requires Docker (or compatible) and the `anarkiwi/asid-vice:latest` image — see
-[anarkiwi/asid-vice](https://github.com/anarkiwi/asid-vice).
+Requires Docker and [asid-vice](https://github.com/anarkiwi/asid-vice).
+Use `--image anarkiwi/asid-vice:3.11.0.0` for VICE 3.11. The default is
+`anarkiwi/asid-vice:latest`. Set `VICE_DRIVER_HOST` to the Docker host address
+when the published monitor port is reachable through a different host.
 
 The SID-Wizard editor disk is fetched on demand from CSDB and cached
 under `~/.cache/sidwizard-driver/` (override with `--d64 <path>` or
