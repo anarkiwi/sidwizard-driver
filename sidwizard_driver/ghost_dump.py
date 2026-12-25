@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 
+from dejennings.patterns import Pattern, find
 from vice_driver import BinMon, ViceContainerError
 
 from .cli import add_capture, capture_session, configure_logging, report_error
@@ -80,6 +81,16 @@ PLAYER_ZP_LABELS = {
     0x69: "CHORDPOS",
 }
 
+# cpx # / bne / ldy # / lda (),y / bmi / iny / cmp # / beq / inc abs
+FILTER_PROGRAM = Pattern("E0 ?? D0 ?? A0 ?? B1 ?? 30 ?? C8 C9 ?? F0 ?? EE {inc:w}")
+
+# lda FREQLO,x / adc DETUNER,x (abs,X and zp,X) and the opcode after it.
+WRPITCH_ABS = Pattern("B5 10 7D {detuner:w} {after}")
+WRPITCH_ZP = Pattern("B5 10 75 {detuner} {after} ??")
+# php (editor build with MIDI) or sta abs,X (exported build). ADDFREQ,
+# which begins alike, goes on with sta zp,X.
+WRPITCH_AFTER = (0x08, 0x9D)
+
 PER_VOICE_STRIDE = 7
 N_VOICES = 3
 
@@ -123,23 +134,18 @@ def find_filter_selfmod_addrs(player_code: bytes, base_addr: int) -> tuple[int, 
     Raises ``ValueError`` if the signature is not found, or if the
     ``inc`` sanity check disagrees.
     """
-    for i in range(len(player_code) - 17):
-        if (
-            player_code[i : i + 11 : 2] == b"\xe0\xd0\xa0\xb1\x30\xc8"
-            and player_code[i + 11 : i + 16 : 2] == b"\xc9\xf0\xee"
-        ):
-            fltctrl = base_addr + i + 1
-            fltposi = base_addr + i + 5
-            cwepcnt = base_addr + i + 12
-            inc_target = player_code[i + 16] | (player_code[i + 17] << 8)
-            if inc_target != cwepcnt:
-                raise ValueError(
-                    f"FLTPOSI signature matched at offset {i} but the "
-                    f"`inc abs` target ${inc_target:04X} disagrees with the "
-                    f"computed CWEPCNT address ${cwepcnt:04X}"
-                )
-            return fltctrl, fltposi, cwepcnt
-    raise ValueError("filter-program self-mod signature not found in player code")
+    match = next(iter(find(player_code, FILTER_PROGRAM)), None)
+    if match is None:
+        raise ValueError("filter-program self-mod signature not found in player code")
+    at = base_addr + match.addr
+    fltctrl, fltposi, cwepcnt = at + 1, at + 5, at + 12
+    if match.captures["inc"] != cwepcnt:
+        raise ValueError(
+            f"FLTPOSI signature matched at offset {match.addr} but the "
+            f"`inc abs` target ${match.captures['inc']:04X} disagrees with the "
+            f"computed CWEPCNT address ${cwepcnt:04X}"
+        )
+    return fltctrl, fltposi, cwepcnt
 
 
 def find_detuner_base_addr(player_code: bytes, base_addr: int) -> int:
@@ -174,40 +180,26 @@ def find_detuner_base_addr(player_code: bytes, base_addr: int) -> int:
     Raises ``ValueError`` if no instance of the disambiguated
     signature is found.
     """
-    # WRPITCH continuation bytes (= bytes immediately after the adc):
-    #   $08 = php  (editor + MIDI_support inserts php; clc; adc
-    #               pitchShiftLo,X before the SID store)
-    #   $9D = sta abs,X  (exported build stores directly to SIDG.FREQ+0)
-    # ADDFREQ's continuation is $95 (sta zp,X) — rejected.
-    continuations = (0x08, 0x9D)
-    for i in range(len(player_code) - 5):
-        if not (player_code[i] == 0xB5 and player_code[i + 1] == 0x10):
-            continue
-        opcode = player_code[i + 2]
-        if opcode == 0x7D:  # adc abs,X — 3-byte instruction
-            if i + 5 >= len(player_code):
-                continue
-            cont = player_code[i + 5]
-            if cont in continuations:
-                detuner_addr = player_code[i + 3] | (player_code[i + 4] << 8)
-                return detuner_addr
-        elif opcode == 0x75:  # adc zp,X — 2-byte instruction
-            cont = player_code[i + 4]
-            if cont in continuations:
-                detuner_zp = player_code[i + 3]
-                # CONST_VAR lives above the per-voice VARIABLES block
-                # ($10..$5F) — reject low-ZP false positives.
-                if 0x60 <= detuner_zp <= 0xFE:
-                    return detuner_zp
-                raise ValueError(
-                    f"WRPITCH zp,X signature matched but DETUNER operand "
-                    f"${detuner_zp:02X} is outside the expected ZP range "
-                    f"$60..$FE — likely a false-positive at "
-                    f"offset ${base_addr + i:04X}"
-                )
-    raise ValueError(
-        "WRPITCH (lda FREQLO; adc DETUNER; php|sta-abs) signature not found in player code"
-    )
+    matches = [
+        (match.addr, match.captures["detuner"], pattern)
+        for pattern in (WRPITCH_ABS, WRPITCH_ZP)
+        for match in find(player_code, pattern)
+        if match.captures["after"] in WRPITCH_AFTER
+    ]
+    if not matches:
+        raise ValueError(
+            "WRPITCH (lda FREQLO; adc DETUNER; php|sta-abs) signature not found in player code"
+        )
+    offset, detuner, pattern = min(matches, key=lambda m: m[0])
+    # CONST_VAR lies above the per-voice VARIABLES block ($10..$5F).
+    if pattern is WRPITCH_ZP and not 0x60 <= detuner <= 0xFE:
+        raise ValueError(
+            f"WRPITCH zp,X signature matched but DETUNER operand "
+            f"${detuner:02X} is outside the expected ZP range "
+            f"$60..$FE — likely a false-positive at "
+            f"offset ${base_addr + offset:04X}"
+        )
+    return detuner
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
