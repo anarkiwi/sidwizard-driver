@@ -64,9 +64,8 @@ def test_release_on_failed_dispatch():
     ]
 
 
-def test_repeated_load_waits_for_unpacker():
+def test_repeated_load_waits_for_unpacker(bm):
     """Reusing a module does not require its author or header to change."""
-    bm = MagicMock()
     driver = Sidwizard(bm)
     keyboard = Keyboard(0x2000, 0x2100, 0x2200, 0x2300)
     bm.mem_get.return_value = bytes.fromhex(
@@ -89,9 +88,9 @@ def test_repeated_load_waits_for_unpacker():
     ]
 
 
-def test_missing_file_stops_on_directory_wrap():
+def test_missing_file_stops_on_directory_wrap(bm):
     """Never confirm a selection when the requested file is absent."""
-    driver = Sidwizard(MagicMock())
+    driver = Sidwizard(bm)
     with (
         patch("sidwizard_driver.sidwizard.load_target"),
         patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)),
@@ -107,9 +106,8 @@ def test_missing_file_stops_on_directory_wrap():
 @pytest.mark.parametrize(
     "status,jobs", [(0x40, bytes(6)), (0x80, bytes(6)), (0, b"\x80" + bytes(5))]
 )
-def test_directory_io(status, jobs):
+def test_directory_io(status, jobs, bm):
     """EOI is normal, pending jobs and serial errors are not."""
-    bm = MagicMock()
     bm.mem_get.side_effect = [jobs, bytes([status])]
     driver = Sidwizard(bm)
     if status == 0x40:
@@ -119,13 +117,12 @@ def test_directory_io(status, jobs):
             driver._check_directory()
 
 
-def test_selector_field():
+def test_selector_field(bm):
     """Use only the active selector's filename field."""
     layout = bytes.fromhex(
         "ad 01 30 f0 0e a9 00 a2 04 20 00 12 38 20 00 13 a0 02 d0 0a "
         "a9 04 85 02 a9 0a a2 04 a0 00 8c 02 30"
     )
-    bm = MagicMock()
     driver = Sidwizard(bm)
     bm.mem_get.side_effect = [layout, b"\x02", b"\x01", b"TEST ", layout, b"\x00"]
     assert driver._current_filename_selection() == "TEST"
@@ -133,9 +130,8 @@ def test_selector_field():
     assert driver._current_filename_selection() is None
 
 
-def test_writable_disk_requires_sensor_transition():
+def test_writable_disk_requires_sensor_transition(bm):
     """A stale high sensor reading cannot confirm a new insertion."""
-    bm = MagicMock()
     bm.mem_get.side_effect = [b"\x10", b"\x00", b"\x00", b"\x10"]
     with patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)):
         driver = Sidwizard(bm)
@@ -145,9 +141,8 @@ def test_writable_disk_requires_sensor_transition():
     assert bm.run_until.call_count == 4
 
 
-def test_writable_disk_times_out_without_a_sensor_change():
+def test_writable_disk_times_out_without_a_sensor_change(bm):
     """A sensor that never drops is reported as a driver error."""
-    bm = MagicMock()
     bm.mem_get.return_value = b"\x10"
     with patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)):
         driver = Sidwizard(bm)
@@ -159,9 +154,8 @@ def test_writable_disk_times_out_without_a_sensor_change():
     bm.run_until.assert_not_called()
 
 
-def test_handler_is_reached_once_its_code_is_resident():
+def test_handler_is_reached_once_its_code_is_resident(bm):
     """Lookups that fail while the editor unpacks are retried."""
-    bm = MagicMock()
     driver = Sidwizard(bm)
     locate = MagicMock(side_effect=[SidwizardError("unpacking"), 0x1234])
     driver._reach_handler(locate, 5.0)
@@ -170,9 +164,9 @@ def test_handler_is_reached_once_its_code_is_resident():
         driver._reach_handler(MagicMock(side_effect=SidwizardError("absent")), 0)
 
 
-def test_cycle_wait_returns_the_first_reading_past_the_interval():
+def test_cycle_wait_returns_the_first_reading_past_the_interval(bm):
     """The interval is measured on the emulated CPU clock."""
-    driver = Sidwizard(MagicMock())
+    driver = Sidwizard(bm)
     with patch.object(driver, "cycle", side_effect=[100, 150, 205]):
         assert driver.wait_for_cycles(100) == (100, 205)
     with (

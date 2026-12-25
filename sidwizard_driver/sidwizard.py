@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import logging
-import time
 
-from vice_driver import KEY, BinMon, StateTimeout, wait_for_state
+from vice_driver import KEY, BinMon, Clock, StateTimeout, clock_of, wait_for_state
 from vice_driver.binmon import MEMSPACE_DRIVE8
 from vice_driver.screen import CHARSET_ROM_LOWER, screencode_to_ascii
 
@@ -57,6 +56,11 @@ class Sidwizard:
         self.bm = bm
         self._keyboard: Keyboard | None = None
 
+    @property
+    def clock(self) -> Clock:
+        """The clock the monitor's waits and this driver's deadlines share."""
+        return clock_of(self.bm)
+
     def wait_for_startup_menu(  # pragma: no cover - requires live VICE
         self, timeout: float = 30.0, poll_interval: float = 0.5
     ) -> None:
@@ -65,7 +69,7 @@ class Sidwizard:
         self._reach_handler(lambda: startup_target(self._ram(), check=True), timeout)
 
     def _reach_handler(self, locate, timeout):
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
 
         def located():
             try:
@@ -79,7 +83,7 @@ class Sidwizard:
             )
         except StateTimeout as error:
             raise SidwizardError("Keyboard handler unavailable") from error
-        reach(self.bm, check, deadline - time.monotonic())
+        reach(self.bm, check, deadline - self.clock.monotonic())
 
     def dismiss_startup_menu(self) -> None:  # pragma: no cover - requires live VICE
         """Accept the current startup selection."""
@@ -100,11 +104,11 @@ class Sidwizard:
         self, timeout: float = 60.0, poll_interval: float = 0.5
     ) -> int:
         """Boot the editor within one shared deadline and return the tune header address."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         self.wait_for_startup_menu(timeout=timeout, poll_interval=poll_interval)
         self.dismiss_startup_menu()
         return self.wait_for_editor(
-            timeout=max(0.0, deadline - time.monotonic()), poll_interval=poll_interval
+            timeout=max(0.0, deadline - self.clock.monotonic()), poll_interval=poll_interval
         )
 
     def discover_tuneheader(self) -> int:
@@ -211,12 +215,12 @@ class Sidwizard:
         return self._keyboard
 
     def _tap(self, keys, timeout=5.0, *, until=None):
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         with self.bm.halted():
-            reach(self.bm, self.keyboard.scan, deadline - time.monotonic())
-            press(self.bm, keys, self.keyboard.decoded, deadline - time.monotonic())
+            reach(self.bm, self.keyboard.scan, deadline - self.clock.monotonic())
+            press(self.bm, keys, self.keyboard.decoded, deadline - self.clock.monotonic())
             if until is not None:
-                reach(self.bm, until, deadline - time.monotonic())
+                reach(self.bm, until, deadline - self.clock.monotonic())
         if self.bm.auto_resume:
             self.bm.exit()
 
@@ -224,7 +228,7 @@ class Sidwizard:
         self, timeout: float = 10.0
     ) -> None:  # pragma: no cover - requires live VICE
         """Open the module selection dialog."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         self._tap([KEY.LSHIFT, KEY.F7], timeout, until=self.keyboard.scan)
         cursor = self.keyboard.menu_cursor
         seen = set()
@@ -233,9 +237,11 @@ class Sidwizard:
             if row in seen:
                 raise SidwizardError(f"Load Tune unreachable from menu row {row}")
             seen.add(row)
-            self._tap([KEY.CRSRUD], deadline - time.monotonic(), until=self.keyboard.scan)
+            self._tap([KEY.CRSRUD], deadline - self.clock.monotonic(), until=self.keyboard.scan)
         with self.bm.halted():
-            self._tap([KEY.RETURN], deadline - time.monotonic(), until=self.keyboard.file_loop)
+            self._tap(
+                [KEY.RETURN], deadline - self.clock.monotonic(), until=self.keyboard.file_loop
+            )
             self._check_directory()
         if self.bm.auto_resume:
             self.bm.exit()
@@ -280,7 +286,7 @@ class Sidwizard:
 
     def attach_writable_disk(self, path: str, timeout: float = 10.0) -> None:
         """Wait for the 1541 firmware to observe insertion of a writable D64."""
-        deadline = time.monotonic() + timeout
+        deadline = self.clock.monotonic() + timeout
         with self.bm.halted():
             self.bm.attach_drive(path, unit=8, drive=0)
             for sensor in (0, 0x10):
@@ -289,7 +295,7 @@ class Sidwizard:
                         self.bm,
                         lambda: self.bm.mem_get(0x1E, 0x1E, memspace=MEMSPACE_DRIVE8)[0],
                         lambda seen, sensor=sensor: seen == sensor,
-                        timeout=deadline - time.monotonic(),
+                        timeout=deadline - self.clock.monotonic(),
                         checkpoint=self.keyboard.scan,
                     )
                 except StateTimeout as error:
