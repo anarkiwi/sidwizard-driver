@@ -1,7 +1,7 @@
 """Monitor routing for the editor smoke command."""
 
 from argparse import Namespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sidwizard_driver import cli, smoke, write_d64_with_prg
 
@@ -60,9 +60,8 @@ def test_capture_session(tmp_path, monkeypatch):
 
 def test_boot_shares_deadline_across_menu_and_editor():
     """A slow menu can consume more than half of the overall boot budget."""
-    driver = smoke.Sidwizard(None)
+    driver = smoke.Sidwizard(Mock(clock=Mock(monotonic=Mock(side_effect=[10, 18]))))
     with (
-        patch("sidwizard_driver.sidwizard.time.monotonic", side_effect=[10, 18]),
         patch.object(driver, "wait_for_startup_menu") as menu,
         patch.object(driver, "dismiss_startup_menu"),
         patch.object(driver, "wait_for_editor") as editor,
