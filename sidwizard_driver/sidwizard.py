@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 
-from vice_driver import KEY, BinMon
+from vice_driver import KEY, BinMon, StateTimeout, wait_for_state
 from vice_driver.binmon import MEMSPACE_DRIVE8
 from vice_driver.screen import CHARSET_ROM_LOWER, screencode_to_ascii
 
@@ -64,16 +64,22 @@ class Sidwizard:
         del poll_interval
         self._reach_handler(lambda: startup_target(self._ram(), check=True), timeout)
 
-    def _reach_handler(self, locate, timeout):  # pragma: no cover - requires live VICE
+    def _reach_handler(self, locate, timeout):
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+
+        def located():
             try:
-                check = locate()
+                return locate()
             except SidwizardError:
-                continue
-            reach(self.bm, check, deadline - time.monotonic())
-            return
-        raise SidwizardError("Keyboard handler unavailable")
+                return None
+
+        try:
+            check = wait_for_state(
+                self.bm, located, lambda address: address is not None, timeout=timeout
+            )
+        except StateTimeout as error:
+            raise SidwizardError("Keyboard handler unavailable") from error
+        reach(self.bm, check, deadline - time.monotonic())
 
     def dismiss_startup_menu(self) -> None:  # pragma: no cover - requires live VICE
         """Accept the current startup selection."""
@@ -278,10 +284,16 @@ class Sidwizard:
         with self.bm.halted():
             self.bm.attach_drive(path, unit=8, drive=0)
             for sensor in (0, 0x10):
-                while True:
-                    reach(self.bm, self.keyboard.scan, deadline - time.monotonic())
-                    if self.bm.mem_get(0x1E, 0x1E, memspace=MEMSPACE_DRIVE8)[0] == sensor:
-                        break
+                try:
+                    wait_for_state(
+                        self.bm,
+                        lambda: self.bm.mem_get(0x1E, 0x1E, memspace=MEMSPACE_DRIVE8)[0],
+                        lambda seen, sensor=sensor: seen == sensor,
+                        timeout=deadline - time.monotonic(),
+                        checkpoint=self.keyboard.scan,
+                    )
+                except StateTimeout as error:
+                    raise SidwizardError(f"Drive 8 saw no disk change: {error}") from error
         if self.bm.auto_resume:
             self.bm.exit()
 
@@ -318,7 +330,7 @@ class Sidwizard:
             raise SidwizardError("cpuhistory_get returned empty list")
         return history[0].cycle
 
-    def wait_for_cycles(  # pragma: no cover - requires live VICE
+    def wait_for_cycles(
         self,
         cycle_count: int,
         timeout: float = 120.0,
@@ -328,14 +340,12 @@ class Sidwizard:
         del poll_interval
         start = self.cycle()
         target = start + cycle_count
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            cur = self.cycle()
-            if cur >= target:
-                return start, cur
-
-        cur = self.cycle()
-        raise SidwizardError(
-            f"wait_for_cycles({cycle_count}) timed out after {timeout:.1f}s; "
-            f"only {cur - start} cycles elapsed"
-        )
+        try:
+            return start, wait_for_state(
+                self.bm, self.cycle, lambda cur: cur >= target, timeout=timeout
+            )
+        except StateTimeout as error:
+            raise SidwizardError(
+                f"wait_for_cycles({cycle_count}) timed out after {timeout:.1f}s; "
+                f"only {error.last - start} cycles elapsed"
+            ) from error
