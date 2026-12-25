@@ -130,28 +130,17 @@ def test_selector_field(bm):
     assert driver._current_filename_selection() is None
 
 
-def test_writable_disk_requires_sensor_transition(bm):
-    """A stale high sensor reading cannot confirm a new insertion."""
-    bm.mem_get.side_effect = [b"\x10", b"\x00", b"\x00", b"\x10"]
-    with patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)):
-        driver = Sidwizard(bm)
-        with patch.object(driver, "_ram", return_value=b""):
-            driver.attach_writable_disk("/tmp/check.d64")
-    bm.attach_drive.assert_called_once_with("/tmp/check.d64", unit=8, drive=0)
-    assert bm.run_until.call_count == 4
-
-
-def test_writable_disk_times_out_without_a_sensor_change(bm):
-    """A sensor that never drops is reported as a driver error."""
-    bm.mem_get.return_value = b"\x10"
-    with patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)):
-        driver = Sidwizard(bm)
-        with (
-            patch.object(driver, "_ram", return_value=b""),
-            pytest.raises(SidwizardError, match="no disk change"),
-        ):
-            driver.attach_writable_disk("/tmp/check.d64", timeout=0)
-    bm.run_until.assert_not_called()
+def test_writable_disk_waits_for_the_drive_then_resumes(bm):
+    """The attach waits for the disk, and the stopped CPU is resumed per policy."""
+    driver = Sidwizard(bm)
+    for resume in (False, True):
+        bm.reset_mock()
+        bm.auto_resume = resume
+        driver.attach_writable_disk("/tmp/check.d64", timeout=3)
+        bm.attach_drive.assert_called_once_with(
+            "/tmp/check.d64", unit=8, drive=0, wait=True, timeout=3
+        )
+        assert bm.exit.call_count == resume
 
 
 def test_handler_is_reached_once_its_code_is_resident(bm):

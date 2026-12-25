@@ -285,21 +285,8 @@ class Sidwizard:
         self.load_attached(filename, tuneheader, load_timeout, max_nav_steps)
 
     def attach_writable_disk(self, path: str, timeout: float = 10.0) -> None:
-        """Wait for the 1541 firmware to observe insertion of a writable D64."""
-        deadline = self.clock.monotonic() + timeout
-        with self.bm.halted():
-            self.bm.attach_drive(path, unit=8, drive=0)
-            for sensor in (0, 0x10):
-                try:
-                    wait_for_state(
-                        self.bm,
-                        lambda: self.bm.mem_get(0x1E, 0x1E, memspace=MEMSPACE_DRIVE8)[0],
-                        lambda seen, sensor=sensor: seen == sensor,
-                        timeout=deadline - self.clock.monotonic(),
-                        checkpoint=self.keyboard.scan,
-                    )
-                except StateTimeout as error:
-                    raise SidwizardError(f"Drive 8 saw no disk change: {error}") from error
+        """Attach a D64 to drive 8 and return once the 1541 can read it."""
+        self.bm.attach_drive(path, unit=8, drive=0, wait=True, timeout=timeout)
         if self.bm.auto_resume:
             self.bm.exit()
 
