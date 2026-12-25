@@ -41,6 +41,7 @@ classifiers = [
 dependencies = [
     "vice-driver>=0.13.0",
     "vagrant-moses>=0.50.0",
+    "dejennings>=0.11.0",
 ]
 
 [project.optional-dependencies]
