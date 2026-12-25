@@ -143,3 +143,40 @@ def test_writable_disk_requires_sensor_transition():
             driver.attach_writable_disk("/tmp/check.d64")
     bm.attach_drive.assert_called_once_with("/tmp/check.d64", unit=8, drive=0)
     assert bm.run_until.call_count == 4
+
+
+def test_writable_disk_times_out_without_a_sensor_change():
+    """A sensor that never drops is reported as a driver error."""
+    bm = MagicMock()
+    bm.mem_get.return_value = b"\x10"
+    with patch.object(Keyboard, "discover", return_value=Keyboard(1, 2, 3, 4)):
+        driver = Sidwizard(bm)
+        with (
+            patch.object(driver, "_ram", return_value=b""),
+            pytest.raises(SidwizardError, match="no disk change"),
+        ):
+            driver.attach_writable_disk("/tmp/check.d64", timeout=0)
+    bm.run_until.assert_not_called()
+
+
+def test_handler_is_reached_once_its_code_is_resident():
+    """Lookups that fail while the editor unpacks are retried."""
+    bm = MagicMock()
+    driver = Sidwizard(bm)
+    locate = MagicMock(side_effect=[SidwizardError("unpacking"), 0x1234])
+    driver._reach_handler(locate, 5.0)
+    assert bm.run_until.call_args.args == (0x1234,)
+    with pytest.raises(SidwizardError, match="handler unavailable"):
+        driver._reach_handler(MagicMock(side_effect=SidwizardError("absent")), 0)
+
+
+def test_cycle_wait_returns_the_first_reading_past_the_interval():
+    """The interval is measured on the emulated CPU clock."""
+    driver = Sidwizard(MagicMock())
+    with patch.object(driver, "cycle", side_effect=[100, 150, 205]):
+        assert driver.wait_for_cycles(100) == (100, 205)
+    with (
+        patch.object(driver, "cycle", side_effect=[100, 150]),
+        pytest.raises(SidwizardError, match="only 50 cycles"),
+    ):
+        driver.wait_for_cycles(100, timeout=0)
