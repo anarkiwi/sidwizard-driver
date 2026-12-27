@@ -26,7 +26,12 @@ jobs:
       - run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
       - run: python -m ruff check sidwizard_driver tests
       - run: python -m black --check sidwizard_driver tests
-      - run: pysayme check --behaviour --dist vice-driver vagrant-moses dejennings
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pysayme
+          key: pysayme-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pysayme-${{ runner.os }}-
+      - run: pysayme check --behaviour
 
   test:
     runs-on: ubuntu-latest
