@@ -42,6 +42,7 @@ dependencies = [
     "vice-driver>=0.15.0",
     "vagrant-moses>=0.50.0",
     "dejennings>=0.11.0",
+    "retrochipmap>=0.1.0",
 ]
 
 [project.optional-dependencies]
