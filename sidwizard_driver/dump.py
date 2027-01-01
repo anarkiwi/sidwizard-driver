@@ -14,7 +14,9 @@ import csv
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Optional, TextIO
 
-PAL_CYCLES_PER_FRAME = 19656
+from retrochipmap.c64 import PAL
+
+PAL_CYCLES_PER_FRAME = PAL.cycles_per_frame
 
 SID_REG_MIN = 0x00
 SID_REG_MAX = 0x18
